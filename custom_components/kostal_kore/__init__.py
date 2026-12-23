@@ -20,12 +20,12 @@ import time
 import traceback
 from collections.abc import Awaitable
 from datetime import timedelta
-from typing import Final
+from typing import Any, Final
 
 from aiohttp.client_exceptions import ClientError
 from homeassistant.const import CONF_HOST, Platform
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 
 from .battery_chemistry import detect_chemistry
@@ -102,6 +102,12 @@ KEY_LOADED_PLATFORMS: Final[str] = "_loaded_platforms"
 SETUP_TIMEOUT_SECONDS: Final[float] = 90.0
 UNLOAD_TIMEOUT_SECONDS: Final[float] = 5.0
 EVENT_POLL_INTERVAL_SECONDS: Final[int] = 30
+
+# Wait before Modbus is probed again after a failed setup, per entry ID. Kept
+# outside the entry store because it must survive the reload.
+DATA_MODBUS_RECOVERY: Final[str] = "kostal_kore_modbus_recovery"
+MODBUS_RECOVERY_INITIAL_DELAY: Final[float] = 30.0
+MODBUS_RECOVERY_MAX_DELAY: Final[float] = 1800.0
 
 # Performance metrics constants
 MEMORY_CLEANUP_MAX_MS: Final[int] = 3000
@@ -212,6 +218,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: PlenticoreConfigEntry) -
         setup_success = await asyncio.wait_for(
             plenticore.async_setup(), timeout=SETUP_TIMEOUT_SECONDS
         )
+    except ConfigEntryAuthFailed:
+        # Wrong password: HA marks the entry SETUP_ERROR, stops retrying and
+        # starts the reauth flow, which reloads the entry with the new password.
+        trace.phase_end("login", success=False)
+        await plenticore.async_unload()
+        trace.phase_end("setup_entry", success=False, reason="ConfigEntryAuthFailed")
+        _log_setup_metrics(start_time, False, trace)
+        raise
     except (ConfigEntryNotReady, TimeoutError, ClientError) as err:
         # The inverter is unreachable or slow to answer (e.g. it is still booting
         # after a power cut): let Home Assistant retry instead of failing for good.
@@ -279,6 +293,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: PlenticoreConfigEntry) -
     trace.phase_begin("event_coordinator_first_refresh")
     try:
         await event_coordinator.async_config_entry_first_refresh()
+    except ConfigEntryAuthFailed:
+        # The first refresh re-raises instead of starting reauth itself, and
+        # this coordinator stops polling after an auth failure.
+        entry.async_start_reauth(hass)
     except Exception as event_err:
         _LOGGER.debug("Initial event refresh failed (non-fatal): %s", event_err)
     trace.phase_end("event_coordinator_first_refresh")
@@ -324,9 +342,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: PlenticoreConfigEntry) -
             _LOGGER.info("Modbus TCP connected to %s:%s", host, port)
         except Exception as err:
             _LOGGER.warning(
-                "Modbus TCP setup failed: %s (REST API still active)", err
+                "Modbus TCP setup failed: %s (REST API still active, "
+                "retrying in the background)", err
+            )
+            await _await_cleanup_step(
+                "Modbus coordinator shutdown", modbus_coordinator.async_shutdown()
             )
             modbus_coordinator = None
+            _schedule_modbus_recovery(hass, entry, request_scheduler)
+        else:
+            hass.data.get(DATA_MODBUS_RECOVERY, {}).pop(entry.entry_id, None)
         trace.phase_end(
             "modbus",
             connected=modbus_coordinator is not None,
@@ -381,7 +406,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: PlenticoreConfigEntry) -
             )
             try:
                 await modbus_proxy.start()
-            except OSError as proxy_err:
+            except (OSError, OverflowError) as proxy_err:
+                # OverflowError: a port outside 0-65535 stored by an older
+                # options flow, which did not check the range.
                 _LOGGER.warning("Modbus proxy failed to start on port %s: %s", proxy_port, proxy_err)
                 modbus_proxy = None
 
@@ -697,6 +724,22 @@ async def _async_unload_loaded_platforms(
     return unload_ok
 
 
+async def _release_reg_1038_features(entry_data: dict[str, Any]) -> None:
+    """Let the switches that hold REG 1038 restore it while Modbus is open.
+
+    Their own removal runs only after the coordinator has closed the client,
+    so a restore written there never reaches the inverter.
+    """
+    for key, label in (
+        ("charge_block_switch", "Charge block restore"),
+        ("grid_feedin_limiter", "Grid feed-in limiter restore"),
+    ):
+        feature = entry_data.get(key)
+        release = getattr(feature, "async_release_for_unload", None)
+        if release is not None:
+            await _await_cleanup_step(label, release())
+
+
 async def _rollback_setup(
     hass: HomeAssistant,
     entry: PlenticoreConfigEntry,
@@ -829,6 +872,48 @@ async def _await_cleanup_step(
         _LOGGER.debug("%s failed during unload: %s", label, err)
 
 
+def _schedule_modbus_recovery(
+    hass: HomeAssistant,
+    entry: PlenticoreConfigEntry,
+    request_scheduler: RequestScheduler,
+) -> None:
+    """Reload the entry once Modbus answers after a failed setup.
+
+    Everything built on Modbus (entities, MQTT bridge, proxy) is created during
+    setup, so it takes a reload to bring it back. The wait survives that reload
+    in ``hass.data`` and keeps growing, so an inverter that answers the probe but
+    fails the setup again does not cause a reload loop.
+    """
+    delays: dict[str, float] = hass.data.setdefault(DATA_MODBUS_RECOVERY, {})
+
+    async def _recover() -> None:
+        while True:
+            delay = delays.get(entry.entry_id, MODBUS_RECOVERY_INITIAL_DELAY)
+            delays[entry.entry_id] = min(delay * 2, MODBUS_RECOVERY_MAX_DELAY)
+            await asyncio.sleep(delay)
+            probe = KostalModbusClient(
+                host=entry.data[CONF_HOST],
+                port=entry.options.get(CONF_MODBUS_PORT, DEFAULT_MODBUS_PORT),
+                unit_id=entry.options.get(CONF_MODBUS_UNIT_ID, DEFAULT_MODBUS_UNIT_ID),
+                request_scheduler=request_scheduler,
+            )
+            try:
+                await probe.connect()
+                await probe.detect_endianness()
+            except Exception as err:
+                _LOGGER.debug("Modbus TCP still not available: %s", err)
+                continue
+            finally:
+                await probe.async_shutdown()
+            _LOGGER.info("Modbus TCP answers again, reloading the integration")
+            hass.config_entries.async_schedule_reload(entry.entry_id)
+            return
+
+    entry.async_create_background_task(
+        hass, _recover(), "kostal_kore_modbus_recovery"
+    )
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: PlenticoreConfigEntry) -> bool:
     """Unload the Kostal Plenticore integration with graceful cleanup."""
     start_time = time.time()
@@ -869,6 +954,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: PlenticoreConfigEntry) 
     soc_ctrl = entry_data.get("soc_controller")
     if soc_ctrl:  # pragma: no cover
         await _await_cleanup_step("SoC controller stop", soc_ctrl.stop())
+    await _release_reg_1038_features(entry_data)
     modbus_proxy = entry_data.get("modbus_proxy")
     if modbus_proxy:  # pragma: no cover
         await _await_cleanup_step("Modbus proxy stop", modbus_proxy.stop())

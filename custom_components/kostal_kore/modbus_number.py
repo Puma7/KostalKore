@@ -29,6 +29,7 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .battery_reg_1038_owner import reg_1038_owner_for_entry
 from .modbus_client import (  # noqa: F401
     READBACK_ABOVE_COMMAND,
     READBACK_BELOW_COMMAND,
@@ -336,6 +337,7 @@ class ModbusNumberEntity(
     ) -> None:
         super().__init__(coordinator)
         self._register = register
+        self._entry_id = entry_id
         self._read_only = read_only
         self._english_name = name
         self._attr_icon = icon
@@ -444,6 +446,13 @@ class ModbusNumberEntity(
             attrs["last_command_readback"] = self._last_command[2]
         return attrs
 
+    def _reg_1038_owner(self) -> str | None:
+        """Label of the feature that drives this register, if there is one."""
+        hass = getattr(self, "hass", None)
+        if hass is None or self._register.name != REG_BAT_MAX_CHARGE_LIMIT.name:
+            return None
+        return reg_1038_owner_for_entry(hass, self._entry_id)
+
     async def async_set_native_value(self, value: float) -> None:
         """Write a new value to the Modbus register with safety validation."""
         if self._read_only:
@@ -466,6 +475,14 @@ class ModbusNumberEntity(
                 self._register.name,
             )
             raise ServiceValidationError("Modbus number value is outside its allowed range")
+        # Same arbitration as the MQTT bridge and the Modbus proxy: a write
+        # here would lift the limit of the feature that owns the register, and
+        # that feature would overwrite it again seconds later.
+        if (owner := self._reg_1038_owner()) is not None:
+            raise ServiceValidationError(
+                f"{self._english_name} is currently controlled by {owner}. "
+                "Turn that feature off before setting the limit."
+            )
 
         previous = self.coordinator.last_commanded(self._register.name)
         if previous != value:
@@ -489,7 +506,15 @@ class ModbusNumberEntity(
         if (self._ignored_baseline is not None
                 and self._ignored_baseline[0] == self.coordinator.command_revision(self._register.name)):
             previous = self._ignored_baseline[1]
-        await self.coordinator.async_write_register(self._register, value)
+        if self._register.name == REG_BAT_MAX_CHARGE_LIMIT.name:
+            # A client retry must not overwrite a feature that took over the
+            # register while the first attempt failed.
+            await self.coordinator.async_write_register(
+                self._register, value,
+                precondition=lambda: self._reg_1038_owner() is None,
+            )
+        else:
+            await self.coordinator.async_write_register(self._register, value)
         write_generation = self.coordinator.client.connection_generation
         revision = self.coordinator.command_revision(self._register.name)
 

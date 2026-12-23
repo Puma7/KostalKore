@@ -104,10 +104,11 @@ async def _get_settings_data_safe(plenticore: Any, operation: str) -> dict[str, 
             if hasattr(plenticore, "async_get_settings_cached")
             else plenticore.client.get_settings
         )
-        return await asyncio.wait_for(
+        settings: dict[str, Any] = await asyncio.wait_for(
             getter(),
             timeout=SELECT_SETTINGS_FETCH_TIMEOUT_SECONDS
         )
+        return settings
     except Exception as err:
         _handle_select_error(err, operation)
         return {}
@@ -317,6 +318,20 @@ class PlenticoreDataSelect(
                     "Rollback also failed for %s: %s", self.entity_id, rb_err,
                 )
             raise
+        # current_option reads the coordinator snapshot, which still holds the
+        # old mode until the next poll (30-90 s); without a refresh the UI snaps
+        # back and the change looks like it failed.
+        try:
+            await self.coordinator.async_request_refresh()
+        except (
+            ApiException,
+            ClientError,
+            TimeoutError,
+            asyncio.TimeoutError,
+            UpdateFailed,
+            RuntimeError,
+        ) as err:
+            _LOGGER.debug("Select refresh after write failed: %s", err)
         self.async_write_ha_state()
 
     @property

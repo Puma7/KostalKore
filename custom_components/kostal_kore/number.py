@@ -63,6 +63,18 @@ LEGACY_SETTING_ALIASES: Final[dict[str, str]] = {
     SettingId.BATTERY_LIMIT_FALLBACK_DISCHARGE_POWER: "Battery:MaxDischargePowerFallback",
     SettingId.BATTERY_LIMIT_FALLBACK_TIME: SettingId.BATTERY_TIME_UNTIL_FALLBACK,
 }
+# Settings that current firmware reports under another name than the one KORE
+# was written for. The entity uses the device's name only if the inverter does
+# not offer the original one, so existing entities keep their unique ID.
+RENAMED_SETTING_ALIASES: Final[dict[str, str]] = {
+    "Battery:Winter:MinSocRel": "Battery:Winter:MinSoC",
+    "Battery:Esb:MinSocRel": "Battery:Esb:MinSoC",
+    "Battery:Esb:StartSocRel": "Battery:Esb:StartSoC",
+    "Battery:ComMonitorTime": "Battery:ComMonitor:Time",
+    "EnergyManagement:BatCtrlPowerOffset": "EnergyMgmt:BatCtrl:PowerOffset",
+    "EnergyManagement:LimitGridSupply": "EnergyMgmt:LimitGridSupply",
+    "EnergyManagement:SmartControlFallbackMaxTime": "EnergyMgmt:SmartControl:FallbackMaxTime",
+}
 LEGACY_SETTING_REVERSE: Final[dict[str, str]] = {
     v: k for k, v in LEGACY_SETTING_ALIASES.items()
 }
@@ -165,11 +177,17 @@ async def _get_settings_data_safe(plenticore: Any, operation: str) -> dict[str, 
             if hasattr(plenticore, "async_get_settings_cached")
             else plenticore.client.get_settings
         )
-        return await asyncio.wait_for(
+        settings: dict[str, Any] = await asyncio.wait_for(
             getter(), timeout=SETTINGS_TIMEOUT_SECONDS
         )
+        return settings
     except Exception as err:
         return _handle_number_error(err, operation)
+
+
+def _read_format(step: float) -> str:
+    """Formatter for reading a setting back: keep decimals for a step below 1."""
+    return "format_float" if step < 1 else "format_round"
 
 
 def create_battery_number_description(
@@ -203,14 +221,17 @@ def create_battery_number_description(
         name=name,
         native_unit_of_measurement=unit,
         native_max_value=max_value or BATTERY_MAX_POWER_WATTS,
-        native_min_value=min_value or BATTERY_MIN_POWER_WATTS,
+        # "is None", not "or": an explicit minimum of 0 must stay 0.
+        native_min_value=(
+            BATTERY_MIN_POWER_WATTS if min_value is None else min_value
+        ),
         native_step=step or BATTERY_POWER_STEP_WATTS,
         entity_category=CONFIG_ENTITY_CATEGORY,
         entity_registry_enabled_default=DEFAULT_ENTITY_REGISTRY_ENABLED,
         icon=icon or "mdi:battery",
         module_id=ModuleId.DEVICES_LOCAL,
         data_id=data_id or key,
-        fmt_from="format_round",
+        fmt_from=_read_format(step or BATTERY_POWER_STEP_WATTS),
         fmt_to="format_round_back",
     )
 
@@ -258,7 +279,7 @@ def create_power_number_description(
         icon=icon or "mdi:flash",
         module_id=ModuleId.DEVICES_LOCAL,
         data_id=data_id or key,
-        fmt_from="format_round",
+        fmt_from=_read_format(step or DEFAULT_POWER_STEP_WATTS),
         fmt_to="format_round_back",
     )
 
@@ -721,7 +742,7 @@ NUMBER_SETTINGS_DATA = [
         native_step=0.1,
         module_id=ModuleId.DEVICES_LOCAL,
         data_id="ActivePower:ExtCtrlP:P_fine",
-        fmt_from="format_round",
+        fmt_from="format_float",
         fmt_to="format_round_back",
     ),
     # Inverter Control Settings
@@ -769,7 +790,7 @@ NUMBER_SETTINGS_DATA = [
         native_step=0.01,
         module_id=ModuleId.DEVICES_LOCAL,
         data_id="ReactivePower:FixCosPhi:DeltaCosPhi",
-        fmt_from="format_round",
+        fmt_from="format_float",
         fmt_to="format_round_back",
     ),
     PlenticoreNumberEntityDescription(
@@ -858,7 +879,7 @@ NUMBER_SETTINGS_DATA = [
         native_step=0.1,
         module_id=ModuleId.DEVICES_LOCAL,
         data_id="LvrtHvrt:KFactorLvrt",
-        fmt_from="format_round",
+        fmt_from="format_float",
         fmt_to="format_round_back",
     ),
     PlenticoreNumberEntityDescription(
@@ -872,7 +893,7 @@ NUMBER_SETTINGS_DATA = [
         native_step=0.1,
         module_id=ModuleId.DEVICES_LOCAL,
         data_id="LvrtHvrt:KFactorHvrt",
-        fmt_from="format_round",
+        fmt_from="format_float",
         fmt_to="format_round_back",
     ),
     PlenticoreNumberEntityDescription(
@@ -947,7 +968,7 @@ NUMBER_SETTINGS_DATA = [
         native_step=0.1,
         module_id=ModuleId.DEVICES_LOCAL,
         data_id="LvrtHvrt:GradientAndTime",
-        fmt_from="format_round",
+        fmt_from="format_float",
         fmt_to="format_round_back",
     ),
     # Power of Frequency Settings
@@ -963,7 +984,7 @@ NUMBER_SETTINGS_DATA = [
         native_step=0.1,
         module_id=ModuleId.DEVICES_LOCAL,
         data_id="POfF:NominalFrequency",
-        fmt_from="format_round",
+        fmt_from="format_float",
         fmt_to="format_round_back",
     ),
     PlenticoreNumberEntityDescription(
@@ -978,7 +999,7 @@ NUMBER_SETTINGS_DATA = [
         native_step=0.1,
         module_id=ModuleId.DEVICES_LOCAL,
         data_id="POfF:ReductionStartFrequency",
-        fmt_from="format_round",
+        fmt_from="format_float",
         fmt_to="format_round_back",
     ),
     PlenticoreNumberEntityDescription(
@@ -993,7 +1014,7 @@ NUMBER_SETTINGS_DATA = [
         native_step=0.1,
         module_id=ModuleId.DEVICES_LOCAL,
         data_id="POfF:ReductionEndFrequency",
-        fmt_from="format_round",
+        fmt_from="format_float",
         fmt_to="format_round_back",
     ),
     PlenticoreNumberEntityDescription(
@@ -1008,7 +1029,7 @@ NUMBER_SETTINGS_DATA = [
         native_step=0.1,
         module_id=ModuleId.DEVICES_LOCAL,
         data_id="POfF:DelayReactionTime",
-        fmt_from="format_round",
+        fmt_from="format_float",
         fmt_to="format_round_back",
     ),
     # Power of Voltage Settings
@@ -1023,7 +1044,7 @@ NUMBER_SETTINGS_DATA = [
         native_step=0.01,
         module_id=ModuleId.DEVICES_LOCAL,
         data_id="POfU:ReductionStartVoltage",
-        fmt_from="format_round",
+        fmt_from="format_float",
         fmt_to="format_round_back",
     ),
     PlenticoreNumberEntityDescription(
@@ -1037,7 +1058,7 @@ NUMBER_SETTINGS_DATA = [
         native_step=0.01,
         module_id=ModuleId.DEVICES_LOCAL,
         data_id="POfU:ReductionEndVoltage",
-        fmt_from="format_round",
+        fmt_from="format_float",
         fmt_to="format_round_back",
     ),
     PlenticoreNumberEntityDescription(
@@ -1351,6 +1372,14 @@ async def async_setup_entry(
                     legacy_id,
                     description.name,
                 )
+        renamed_id = RENAMED_SETTING_ALIASES.get(str(description.data_id))
+        if renamed_id is not None:
+            offered = {
+                setting.id
+                for setting in available_settings_data.get(description.module_id, ())
+            }
+            if description.data_id not in offered and renamed_id in offered:
+                description_to_use = replace(description, data_id=renamed_id)
         if not is_rest_write_supported_target(str(description_to_use.data_id)):
             _LOGGER.debug(
                 "Skipping REST number %s (%s) because it is Modbus-only",

@@ -37,7 +37,8 @@
     "abort": {
       "already_configured": "[%key:common::config_flow::abort::already_configured_device%]",
       "reconfigure_successful": "[%key:common::config_flow::abort::reconfigure_successful%]",
-      "reauth_successful": "[%key:common::config_flow::abort::reauth_successful%]"
+      "reauth_successful": "[%key:common::config_flow::abort::reauth_successful%]",
+      "reauth_restart_required": "The new credentials were saved, but the integration could not be reloaded. Restart Home Assistant."
     },
     "error": {
       "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
@@ -52,9 +53,8 @@
     },
     "step": {
       "reauth_confirm": {
-        "description": "Re-enter your credentials. The host from the existing configuration will be used.",
+        "description": "The inverter {host} rejected the stored password. Enter the current password of the inverter's web interface. Leave the service code empty to keep the stored one.",
         "data": {
-          "host": "Host/IP (read-only, uses existing entry)",
           "password": "[%key:common::config_flow::data::password%]",
           "service_code": "[%key:component::kostal_kore::config::step::user::data::service_code%]"
         }

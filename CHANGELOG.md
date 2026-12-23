@@ -7,6 +7,154 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.22] - 2026-12-23
+
+### Fixed
+- Battery features only restore the registers they changed (REG 1034/1038/1040):
+  - Stopping an idle SoC controller (every reload or unload, and Target SoC
+    set below 10 %) no longer writes REG 1038 and 1040. Before, it set both to
+    the device maximum, which lifted an active *Block Battery Charging* and
+    dropped the discharge limit you had set.
+  - Ending a SoC session restores REG 1038 once, to the value read at the
+    start. Before, `stop()` restored a second time with the snapshot already
+    used up and wrote the device maximum. A battery-temperature pause keeps the
+    snapshot. The controller no longer writes REG 1040, which it never changes.
+  - A refused *Block Battery Charging* or *Grid Feed-In Optimizer* turn-on no
+    longer remembers the other feature's REG 1038 value. Before, a later
+    turn-off "restored" it, for example 0 W, which kept charging blocked with
+    no switch on.
+  - Turning either switch off while it is already off writes nothing. Before,
+    it wrote the device maximum to REG 1038 although another feature held it.
+  - On reload or unload both switches restore REG 1038 before the Modbus
+    connection closes. Before, the restore ran after it and never reached the
+    inverter.
+  - A battery test that is refused (REG 1038 taken by another feature)
+    writes nothing. Before, it reset REG 1034/1038/1040 to 20000 W. A test that
+    stops after the pre-flight's own write check restores the limits read at
+    its start, and does so before it releases REG 1038.
+- Turning on the *Grid Feed-In Optimizer* while it is already running (which
+  automations do) is a no-op. Before, the old control loop restored and
+  released REG 1038 while the new loop kept writing.
+- A Target SoC set while the controller is stopping is no longer lost: setting
+  the target and stopping run one at a time. Once a reload or unload has
+  restored REG 1038, both switches refuse a turn-on until the entry is set up
+  again. Cancelling a turn-off, a SoC stop or a battery test during the restore
+  still releases REG 1038.
+  A turn-on of either switch while its turn-off is still restoring waits for
+  it. Before, the switch ended up on without holding REG 1038.
+- The *Block Battery Charging* keepalive keeps running after a failed write
+  (for example the nightly `Server device failure`) and blocks again once the
+  inverter answers. Before, one failed write ended it while the switch still
+  showed on.
+- A non-finite value (`nan`, `inf`, e.g. from a template) for Target SoC, the
+  SoC controller's charge/discharge power or the feed-in limit is rejected.
+  Before, NaN started grid charging to 95 % or set the device maximum.
+- An IPv6 inverter address works: the device link is `http://[2001:db8::5]`.
+  Before, the invalid `http://2001:db8::5` made Home Assistant reject every
+  entity of the entry.
+- *Total Grid Consumption* and *Battery Charge Total* fetch their inputs
+  themselves. Before, they stayed unknown once the raw statistic sensors they
+  are summed from were disabled.
+- Grid-code settings with a 0.01 or 0.1 step (cos φ, voltages, frequencies,
+  K factors) are read back with their decimals. Before, 0.35 showed as 0 and
+  the inverter's own min/max were rounded too.
+- The battery-mode select shows the new mode right after a change instead of
+  snapping back until the next poll.
+- The debug bundle redacts the battery serial number from the REST snapshot
+  (`BatSerialNo`, `Properties:SerialNo`).
+- A missing battery discharge counter (failed slow read) no longer records a
+  0 kWh State-of-Health sample, which skewed the degradation trend for weeks.
+- The fire-safety rate alarms for battery temperature, battery voltage and
+  controller temperature need at least 2.5 minutes of data. Before, a single
+  0.1 step right after a restart counted as "6 V/5min" or "3 °C/5min".
+- The migration and orphan-history services are removed when the last entry
+  unloads.
+- Modbus, proxy and KSEM ports are limited to 1–65535 in the options. An
+  out-of-range proxy port stored before is logged and skipped instead of
+  failing the whole setup.
+- Modbus works again with pymodbus 3.6–3.9, which the manifest allows and
+  Home Assistant 2024.12–2025.8 ships for its own Modbus integration. KORE
+  passed the unit ID as `device_id=`, a keyword that exists only from pymodbus
+  3.10: on pymodbus 3.7–3.9 every inverter and KSEM read and write failed with
+  `TypeError`, and pymodbus 3.6 silently ignored it and addressed unit ID 0
+  instead of the configured one. The keyword (`slave=` or `device_id=`) is now
+  chosen from the installed pymodbus.
+- *Import Legacy Plenticore Data* and `kostal_kore.adopt_legacy_entity_ids`
+  now keep the legacy entity IDs. Before, the rebound registry rows stayed on
+  the `kostal_plenticore` platform: KORE could not find them after the reload,
+  created new entities (for example `sensor.new_dc_power`) and left the legacy
+  entity IDs orphaned as "not provided", while the migration reported success.
+  Both now unload the legacy entry first and move its entities to the
+  `kostal_kore` platform. They stop with an error, before changing anything, if
+  the legacy entry cannot be unloaded or a rewritten `unique_id` already
+  belongs to another KORE entity; the legacy entry is then loaded again. Only a
+  duplicate of the same kind (sensor, number, ...) is replaced, and a KORE entry
+  that does not load afterwards is reported as an error. The adopt dry-run is
+  unchanged.
+- After `copy_legacy_history` or *Apply orphan history mapping* merged history
+  into an entity, the recorder kept using that entity's deleted metadata row.
+  On SQLite its next state failed with `FOREIGN KEY constraint failed` and the
+  recorder dropped the batch ("Unhandled database error"). SQLite could also
+  give the freed id to a new entity, which then received the merged entity's
+  states. The merge now runs as a job in the recorder thread and clears the
+  recorder's cached metadata ids for the merged entities afterwards. A failed
+  merge is logged as well.
+- A rejected password now starts Home Assistant's reauth flow. At setup, KORE
+  raises `ConfigEntryAuthFailed` instead of returning `False` (which left the
+  entry in SETUP_ERROR with no way to enter a new password); while polling, a
+  rejected re-login no longer ends as `UpdateFailed`. Because pykoplenti
+  reports every HTTP 400 as `AuthenticationException`, a polling coordinator
+  first confirms with a login on a separate client; once confirmed, all
+  coordinators stop polling until the entry is reloaded, and entities no longer
+  read or write either. A password rejected after the login during setup starts
+  the reauth flow too.
+- The reauth form asks only for the password and service code (the host field
+  was ignored), keeps the stored service code when the field is left empty, and
+  no longer overwrites the entry title. It shows connection errors, and says so
+  if Home Assistant has to be restarted for the new password to take effect.
+- Repair issues are no longer marked fixable: KORE has no repair fix flow, so
+  Home Assistant logged "Invalid repairs platform" and **Fix** only deleted the
+  issue. The `auth_failed` issue is gone (reauth replaces it, an old one is
+  cleared); `installer_required` stays as an informational issue.
+- *Battery Max Charge Limit (Modbus)* no longer overwrites register 1038 while
+  *Block Battery Charging*, the Grid Feed-In Optimizer, the SoC controller or
+  the battery test controls it. The write fails with an error that names the
+  feature, as it already does over MQTT and the Modbus proxy.
+- MQTT: of several commands for one register within a second, the newest is now
+  written once the second is over. Before, it was dropped, so `5000` followed
+  by `0` left the battery at 5000 W. A failed write no longer uses up the slot.
+- MQTT: `battery_min_soc` and `battery_max_soc` outside the documented 5..100 %
+  are rejected instead of being sent to the inverter.
+- MQTT: `modbus/available` turns `offline` while the inverter does not answer
+  over Modbus and `online` again afterwards. A poll no longer aborts a publish
+  that is still running, so a slow broker also receives the `proxy/` topics.
+- Modbus that is unreachable during setup comes back by itself: KORE probes it
+  in the background and reloads once the inverter answers. Before, Modbus
+  entities, MQTT bridge and proxy stayed missing until a manual reload.
+- SoC controller: changing the target to the other side of the current SoC no
+  longer ends the session as "target reached", and a target that is refused
+  because another feature controls register 1038 is no longer shown as set.
+- Shadow management: switching one DC string takes the other strings' setting
+  from the inverter instead of the last poll, one switch at a time. Before, two
+  quick changes could undo each other, and an unknown value was written as 0.
+- Battery winter minimum SoC, ESB minimum/start SoC, communication monitor time,
+  battery control power offset, grid supply limit and smart-control fallback
+  time get an entity (disabled by default) on firmware that reports them under
+  their newer names, such as `Battery:Winter:MinSoC`.
+- The advanced write arm switch turns off in the UI when its time is over; the
+  update ran outside the event loop and failed.
+- A Modbus reconnect on which the inverter refuses the byte-order read counts
+  as a failed poll instead of an unexpected error with a traceback.
+
+### Changed
+- `em_state` shows values Kostal does not document (32 and above) as
+  "Unknown EM State" with the number. The former names, such as "Winter Mode
+  Step 3" for 32, had no source. Automations that compare with them need the
+  new text.
+- A setting the inverter accepts but does not apply is logged as a warning.
+- Docs (EN/DE troubleshooting): what happens when the inverter password
+  changes after setup.
+
 ## [3.0.21] - 2026-11-13
 
 ### Fixed

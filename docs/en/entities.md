@@ -68,7 +68,7 @@ its value can be unknown, because KORE does not read this setpoint cyclically.
 |---|---|---|---|
 | `controller_temp` | 98 | °C | Temperature of the controller board (PCB). Normal: 30-60°C. Warning from 70°C. The inverter throttles automatically from approx. 75°C. |
 | `total_dc_power` | 100 | W | Total DC input power of all PV strings combined. Positive during the day, 0 or slightly negative at night. |
-| `em_state` | 104 | – | State of the energy manager: 0x00=Idle, 0x02=Emergency charge, 0x08=Winter mode stage 1, 0x10=Winter mode stage 2. |
+| `em_state` | 104 | – | State of the energy manager: 0x00=Idle, 0x02=Emergency charge, 0x08=Winter mode stage 1, 0x10=Winter mode stage 2. Kostal does not document other values; KORE shows them as "Unknown EM State" with the number. |
 | `home_from_battery` | 106 | W | Current power flowing from the battery into the house. > 0 only while the battery is discharging. |
 | `home_from_grid` | 108 | W | Current power flowing from the grid into the house (grid import). 0 when self-sufficient. |
 | `home_from_pv` | 116 | W | Current power flowing directly from the PV modules into the house (self-consumption). |

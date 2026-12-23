@@ -17,7 +17,11 @@ from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    HomeAssistantError,
+)
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -35,6 +39,7 @@ from .helper import (
     ModbusMemoryParityError,  # noqa: F401
     ModbusServerDeviceBusyError,
     ModbusServerDeviceFailureError,  # noqa: F401
+    device_configuration_url,
     firmware_at_least,
     get_hostname_id,
     is_allowed_write_target,
@@ -55,7 +60,6 @@ from .pykoplenti import (
 from .repairs import (
     clear_issue,
     create_api_unreachable_issue,
-    create_auth_failed_issue,
     create_inverter_busy_issue,
 )
 
@@ -123,6 +127,11 @@ def _process_value_text(value: Any) -> str:
 class Plenticore:
     """Manages the Plenticore API."""
 
+    # Class-level defaults: set once the inverter rejects the stored
+    # credentials; a reload after reauth starts with a fresh instance.
+    _credentials_rejected: bool = False
+    _credential_check_lock: asyncio.Lock | None = None
+
     def __init__(self, hass: HomeAssistant, config_entry: ConfigEntry) -> None:
         """Create a new plenticore manager instance."""
         self.hass = hass
@@ -140,7 +149,7 @@ class Plenticore:
         self._shutdown_remove_listener: CALLBACK_TYPE | None = None
 
         self.device_info = DeviceInfo(
-            configuration_url=f"http://{self.host}",
+            configuration_url=device_configuration_url(self.host),
             identifiers={(DOMAIN, self._get_persistent_device_id())},
             manufacturer="Kostal",
             name="Kostal Plenticore",
@@ -208,6 +217,65 @@ class Plenticore:
     def client(self) -> ApiClient:
         """Return the Plenticore API client."""
         return cast(ApiClient, self._client)
+
+    def raise_if_credentials_rejected(self) -> None:
+        """Stop polling once the inverter has rejected the stored credentials.
+
+        Every further request would only repeat a failed login (each one counts
+        towards the inverter's lockout), so coordinators call this before they
+        poll.
+        """
+        if self._credentials_rejected:
+            raise ConfigEntryAuthFailed(
+                f"Inverter {self.host} rejected the stored credentials"
+            )
+
+    async def async_raise_if_credentials_rejected(
+        self, err: AuthenticationException
+    ) -> None:
+        """Raise ConfigEntryAuthFailed if ``err`` means the password is wrong.
+
+        pykoplenti raises ``AuthenticationException`` for every HTTP 400, also
+        for a bad data request, and its automatic re-login turns a rejected
+        password into the same exception. A login with a separate client
+        tells the two apart without touching the polling client's session.
+        """
+        if self._credential_check_lock is None:
+            self._credential_check_lock = asyncio.Lock()
+        async with self._credential_check_lock:
+            if not self._credentials_rejected:
+                self._credentials_rejected = await self._async_login_rejected()
+        if self._credentials_rejected:
+            _LOGGER.error(
+                "Inverter %s rejected the stored credentials; "
+                "re-authentication is required",
+                self.host,
+            )
+            raise ConfigEntryAuthFailed(
+                f"Inverter {self.host} rejected the stored credentials"
+            ) from err
+
+    async def _async_login_rejected(self) -> bool:
+        """Return True if a fresh login with the stored credentials fails."""
+        session = (
+            self._client.websession
+            if self._client is not None
+            else async_get_clientsession(self.hass)
+        )
+        try:
+            async with ApiClient(session, host=self.host) as probe:
+                await asyncio.wait_for(
+                    probe.login(
+                        self.config_entry.data[CONF_PASSWORD],
+                        service_code=self.config_entry.data.get(CONF_SERVICE_CODE),
+                    ),
+                    timeout=15.0,
+                )
+        except AuthenticationException:
+            return True
+        except Exception as err:  # noqa: BLE001 - inconclusive, keep polling
+            _LOGGER.debug("Credential check for %s was inconclusive: %s", self.host, err)
+        return False
 
     def arm_advanced_writes(
         self, ttl_seconds: int = ADVANCED_WRITE_ARM_TTL_SECONDS
@@ -290,11 +358,18 @@ class Plenticore:
             create_api_unreachable_issue(self.hass, entry_id=self.config_entry.entry_id)
             raise ConfigEntryNotReady("Login timed out") from timeout_err  # GEÄNDERT
         except AuthenticationException as err:
+            # Retrying cannot help: HA marks the entry SETUP_ERROR and starts
+            # the reauth flow, which asks for the new password.
             _LOGGER.error(
-                "Authentication exception connecting to %s: %s", self.host, err
+                "Inverter %s rejected the stored credentials: %s", self.host, err
             )
-            create_auth_failed_issue(self.hass, entry_id=self.config_entry.entry_id)
-            return False
+            # Older versions raised a repair issue instead; the reauth
+            # flow supersedes it.
+            clear_issue(self.hass, "auth_failed")  # legacy unscoped ID
+            clear_issue(self.hass, "auth_failed", entry_id=self.config_entry.entry_id)
+            raise ConfigEntryAuthFailed(
+                f"Inverter {self.host} rejected the stored credentials"
+            ) from err
         except (ClientError, TimeoutError) as err:
             _LOGGER.error("Error connecting to %s", self.host)
             create_api_unreachable_issue(self.hass, entry_id=self.config_entry.entry_id)
@@ -356,6 +431,7 @@ class Plenticore:
             )
             for prewarm_result in prewarm_results:
                 if isinstance(prewarm_result, Exception):
+                    await _async_raise_on_auth_failure(self, prewarm_result)
                     _LOGGER.debug(
                         "Capability cache prewarm failed (non-fatal): %s",
                         prewarm_result,
@@ -404,7 +480,7 @@ class Plenticore:
         """
         device_id = self._get_persistent_device_id()
         self.device_info = DeviceInfo(
-            configuration_url=f"http://{self.host}",
+            configuration_url=device_configuration_url(self.host),
             identifiers={(DOMAIN, device_id)},
             manufacturer="Kostal",
             model="Unknown",
@@ -420,6 +496,7 @@ class Plenticore:
             self.available_modules = [m.id for m in modules]
             _LOGGER.debug("Available modules: %s", self.available_modules)
         except (ApiException, ClientError, TimeoutError) as err:
+            await _async_raise_on_auth_failure(self, err)
             _LOGGER.warning("Could not get available modules: %s. Using default assumption.", err)
             # Fallback to defaults if modules can't be fetched (older firmware?)
             self.available_modules = list(DEFAULT_AVAILABLE_MODULES)
@@ -443,6 +520,7 @@ class Plenticore:
                 }
             )
         except (ApiException, ClientError, TimeoutError, asyncio.TimeoutError, KeyError) as err:
+            await _async_raise_on_auth_failure(self, err)
             _LOGGER.error("Could not fetch device metadata: %s", err)
             # Set default device info to prevent setup failure
             self._set_default_device_info()
@@ -472,7 +550,7 @@ class Plenticore:
         hostname = normalize_hostname(network_settings.get(hostname_id), self.host)
 
         self.device_info = DeviceInfo(
-            configuration_url=f"http://{self.host}",
+            configuration_url=device_configuration_url(self.host),
             identifiers={(DOMAIN, serial_no)},
             manufacturer="Kostal",
             model=f"{prod1} {prod2}".strip() or "Unknown",
@@ -518,6 +596,19 @@ class Plenticore:
             self._client = None
 
 
+def _raise_if_credentials_rejected(plenticore: Plenticore) -> None:
+    """Raise ConfigEntryAuthFailed before polling with rejected credentials."""
+    check = getattr(plenticore, "raise_if_credentials_rejected", None)
+    if callable(check):
+        check()
+
+
+async def _async_raise_on_auth_failure(plenticore: Plenticore, err: Exception) -> None:
+    """Turn a rejected re-login during polling into ConfigEntryAuthFailed."""
+    if isinstance(err, AuthenticationException):
+        await plenticore.async_raise_if_credentials_rejected(err)
+
+
 class DataUpdateCoordinatorMixin:
     """Base implementation for read and write data."""
 
@@ -529,6 +620,11 @@ class DataUpdateCoordinatorMixin:
     ) -> Mapping[str, Mapping[str, str]] | None:
         """Read data from Plenticore."""
         if (client := self._plenticore.client) is None:
+            return None
+        try:
+            _raise_if_credentials_rejected(self._plenticore)
+        except ConfigEntryAuthFailed as err:
+            _LOGGER.debug("Not reading %s:%s: %s", module_id, data_id, err)
             return None
 
         try:
@@ -573,6 +669,7 @@ class DataUpdateCoordinatorMixin:
         """Write settings back to Plenticore."""
         if (client := self._plenticore.client) is None:
             return False
+        _raise_if_credentials_rejected(self._plenticore)
 
         _LOGGER.debug(
             "Setting value for %s in module %s to %s", self.name, module_id, value
@@ -711,8 +808,8 @@ class DataUpdateCoordinatorMixin:
                         "Write verification failed: " + "; ".join(mismatches)
                     )
                 if mismatches and not strict_verify:
-                    _LOGGER.debug(
-                        "Non-strict write verification mismatch for %s/%s: %s",
+                    _LOGGER.warning(
+                        "The inverter accepted a write but did not apply it to %s/%s: %s",
                         module_id,
                         list(value.keys()),
                         mismatches,
@@ -965,8 +1062,9 @@ class ProcessDataUpdateCoordinator(
         self._communication_roundtrip_ok = False
         self.fresh_fields.clear()
         try:
+            _raise_if_credentials_rejected(self._plenticore)
             result = await self._async_fetch_process_data()
-        except UpdateFailed:
+        except (UpdateFailed, ConfigEntryAuthFailed):
             self.communication_stale = True
             await self._report_rest_result(False)
             raise
@@ -1028,6 +1126,7 @@ class ProcessDataUpdateCoordinator(
             self._record_failure()
             raise UpdateFailed("Timeout fetching process data") from timeout_err
         except (ApiException, ClientError, TimeoutError, KeyError) as err:
+            await _async_raise_on_auth_failure(self._plenticore, err)
             # KeyError: pykoplenti's virtual PV sums raised it when the inverter
             # briefly omitted a requested value (e.g. pv1 'P' for a few seconds
             # around 03:10, home-assistant/core#183701). The bundled copy now
@@ -1193,6 +1292,8 @@ class SettingDataUpdateCoordinator(
         """Initialize with last-result fallback for 503 errors."""
         super().__init__(*args, **kwargs)
         self._last_result: Mapping[str, Mapping[str, str]] = {}
+        # For settings that several entities change bit by bit.
+        self.read_modify_write_lock = asyncio.Lock()
         # NEU: TTL-Stempel parallel zu _last_result, damit der 503-Fallback
         # nicht beliebig alte Settings weiterserviert (Konsistenz mit
         # ProcessDataUpdateCoordinator._stale_cache_usable).
@@ -1223,8 +1324,9 @@ class SettingDataUpdateCoordinator(
         """Keep last values for display, but expose failed setting reads."""
         self._communication_roundtrip_ok = False
         try:
+            _raise_if_credentials_rejected(self._plenticore)
             result = await self._async_fetch_settings()
-        except UpdateFailed:
+        except (UpdateFailed, ConfigEntryAuthFailed):
             self.communication_stale = True
             await self._report_rest_result(False)
             raise
@@ -1266,6 +1368,7 @@ class SettingDataUpdateCoordinator(
             self._record_success()
             return result
         except (ApiException, ClientError, TimeoutError) as err:
+            await _async_raise_on_auth_failure(self._plenticore, err)
             error_msg = str(err)
             # GEÄNDERT: _record_failure() NICHT mehr unbedingt aufrufen. Bei
             # erfolgreichem 503-Fallback (cached data returned) wurde der
@@ -1407,6 +1510,7 @@ class EventDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if client is None:
             return self._last_result
 
+        _raise_if_credentials_rejected(self._plenticore)
         try:
             events = list(await client.get_events(max_count=25))
             events.sort(key=lambda e: e.start_time, reverse=True)
@@ -1449,6 +1553,7 @@ class EventDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return result
 
         except (ApiException, ClientError, TimeoutError) as err:
+            await _async_raise_on_auth_failure(self._plenticore, err)
             error_msg = str(err)
             if "internal communication error" in error_msg.lower() or "[503]" in error_msg:
                 _LOGGER.debug("Event fetch busy (503), using last event snapshot")
@@ -1556,6 +1661,7 @@ class SelectDataUpdateCoordinator(
         if self._plenticore.client is None:
             return {}
 
+        _raise_if_credentials_rejected(self._plenticore)
         _LOGGER.debug("Fetching select %s for %s", self.name, self._fetch)
 
         # Snapshot fetch map to avoid RuntimeError when entities are added/removed
@@ -1603,6 +1709,7 @@ class SelectDataUpdateCoordinator(
                     if (hass := getattr(self._plenticore, "hass", None)) is not None:
                         clear_issue(hass, "inverter_busy", entry_id=self._plenticore.config_entry.entry_id)
                 except (ApiException, ClientError, TimeoutError) as err:
+                    await _async_raise_on_auth_failure(self._plenticore, err)
                     error_msg = str(err)
                     if "[404]" in error_msg or "not found" in error_msg.lower():
                         _LOGGER.warning(

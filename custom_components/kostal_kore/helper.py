@@ -16,6 +16,7 @@ from typing import Any, Final, cast
 from aiohttp.client_exceptions import ClientError
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import Unauthorized, UnknownUser
+from yarl import URL
 
 from .const import CONF_INSTALLER_ACCESS, DOMAIN
 from .const_ids import ModuleId, SettingId
@@ -313,11 +314,6 @@ EM_STATE_IDLE: Final[int] = 0
 EM_STATE_EMERGENCY_BATTERY_CHARGE: Final[int] = 2
 EM_STATE_WINTER_MODE_STEP_1: Final[int] = 8
 EM_STATE_WINTER_MODE_STEP_2: Final[int] = 16
-EM_STATE_WINTER_MODE_STEP_3: Final[int] = 32
-EM_STATE_SELF_CONSUMPTION: Final[int] = 64
-EM_STATE_PEAK_SHAVING: Final[int] = 128
-EM_STATE_EXPORT_LIMIT: Final[int] = 256
-EM_STATE_BATTERY_MANAGEMENT: Final[int] = 512
 
 
 def _safe_int_conversion(state: str) -> int | str:
@@ -393,6 +389,9 @@ class PlenticoreDataFormatter:
         INVERTER_STATE_MAINTENANCE: "Maintenance",
     }
 
+    # Only the values Kostal documents for register 104. Others do occur (32 has
+    # been seen on a G3), but their meaning is not published, so they are shown
+    # as "Unknown EM State <value>".
     EM_STATES: Final[dict[int, str]] = {
         EM_STATE_IDLE: "Idle",
         1: "n/a",
@@ -400,11 +399,6 @@ class PlenticoreDataFormatter:
         4: "n/a",
         EM_STATE_WINTER_MODE_STEP_1: "Winter Mode Step 1",
         EM_STATE_WINTER_MODE_STEP_2: "Winter Mode Step 2",
-        EM_STATE_WINTER_MODE_STEP_3: "Winter Mode Step 3",
-        EM_STATE_SELF_CONSUMPTION: "Self Consumption",
-        EM_STATE_PEAK_SHAVING: "Peak Shaving",
-        EM_STATE_EXPORT_LIMIT: "Export Limit",
-        EM_STATE_BATTERY_MANAGEMENT: "Battery Management",
     }
 
     @classmethod
@@ -901,3 +895,17 @@ def ensure_installer_access(
     if hass is not None:
         clear_issue(hass, "installer_required", entry_id=getattr(entry, "entry_id", ""))
     return True
+
+
+def device_configuration_url(host: str) -> str | None:
+    """Return the inverter's web UI URL for the device registry, or None.
+
+    An IPv6 address needs brackets in a URL (``http://[2001:db8::5]``); the
+    plain ``f"http://{host}"`` is rejected by the device registry, and then
+    every entity of the entry fails to be added. A host yarl cannot build a
+    URL from is left without a link instead.
+    """
+    try:
+        return str(URL.build(scheme="http", host=str(host).strip()))
+    except (TypeError, ValueError):
+        return None

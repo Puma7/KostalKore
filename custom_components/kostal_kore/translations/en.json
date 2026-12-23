@@ -37,7 +37,8 @@
         "abort": {
             "already_configured": "Device is already configured",
             "reconfigure_successful": "Re-configuration was successful",
-            "reauth_successful": "Re-authentication was successful"
+            "reauth_successful": "Re-authentication was successful",
+            "reauth_restart_required": "The new credentials were saved, but the integration could not be reloaded. Restart Home Assistant."
         },
         "error": {
             "cannot_connect": "Failed to connect",
@@ -52,9 +53,8 @@
         },
         "step": {
             "reauth_confirm": {
-                "description": "Re-enter your credentials. The host from the existing configuration will be used.",
+                "description": "The inverter {host} rejected the stored password. Enter the current password of the inverter's web interface. Leave the service code empty to keep the stored one.",
                 "data": {
-                    "host": "Host/IP (read-only, uses existing entry)",
                     "password": "Password",
                     "service_code": "Service code"
                 }

@@ -24,7 +24,7 @@ Uses strict mode per `mypy.ini`. Should report zero issues.
 
 ### Key dependencies
 - `pykoplenti` 1.5.1 ships inside the integration at `custom_components/kostal_kore/pykoplenti/` (Apache-2.0, see its `README.md` for the changes); import it relatively (`from .pykoplenti import …`), never the PyPI package. Changes against upstream: the login uses `cryptography`'s AES-GCM instead of `pycryptodome`, and concurrent re-logins share one attempt behind a lock (`_relogin`). To update it, apply those changes to the new upstream `api.py`. It is excluded from ruff, mypy strict and the coverage gate; `Tests/test_bundled_pykoplenti.py` covers the login.
-- `pytest-homeassistant-custom-component` provides a mocked Home Assistant runtime for tests.
+- `pytest-homeassistant-custom-component` provides a mocked Home Assistant runtime for tests. One exception to mocked internals: `Tests/test_history_copy_recorder.py` uses the real recorder on in-memory SQLite, because the stale-cache bugs it guards against do not show with a mock.
 - No lockfile exists; `requirements_test.txt` lists unpinned test deps.
 
 ### CI Python versions
@@ -36,5 +36,6 @@ CI (`.github/workflows/ci.yml`) runs the test + mypy job on a Python matrix: **3
 - No GUI, no dev server, no build step. The "hello world" is running the test suite successfully.
 - `main` is the default branch; all work lands via pull requests into `main` and releases are tagged from it. (`develop` is historical/stale — do not target it.)
 - `pymodbus>=3.6` and `pydantic>=1.10,<3` are listed in `manifest.json` but not in `requirements_test.txt`; install them separately (CI does).
+- **pymodbus unit-id keyword**: pymodbus 3.10 renamed the unit-id keyword of the client request methods from `slave=` to `device_id=` and dropped the old name. The `>=3.6` floor stays because HA core's own Modbus integration pins pymodbus 3.6.9–3.9.2 on HA 2024.12–2025.8 (3.11.1+ from 2025.9); a 3.10 floor would fight that pin. So never call `read_holding_registers` / `write_register` / `write_registers` on the pymodbus client directly: go through `custom_components/kostal_kore/pymodbus_compat.py`, which picks the keyword from the installed client's signature. CI re-runs the Modbus tests on pymodbus 3.6.9 and 3.9.2.
 - System package `python3.12-venv` is required on Ubuntu (not pre-installed on cloud VMs).
 - **Documentation layout**: user docs are bilingual with identical file names in `docs/en/` and `docs/de/` (plus `README.md` / `README.de.md`); change both languages together. Developer notes live in `docs/development/` (English only). KOSTAL's own manuals are linked, not copied into the repository.

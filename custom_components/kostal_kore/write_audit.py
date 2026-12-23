@@ -7,7 +7,7 @@ reading through logs.
 Result values:
   "ok"                  — write completed successfully
   "error"               — write attempted but failed (Modbus/network error)
-  "rejected_rate"       — blocked by rate limiter (MQTT bridge)
+  "rejected_rate"       — rate-limited and replaced by a newer command (MQTT bridge)
   "rejected_soc_active" — blocked because SoC controller is active
   "rejected_installer"  — blocked by installer-protection gate
   "rejected_validation" — blocked by value/type validation

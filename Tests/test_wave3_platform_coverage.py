@@ -250,9 +250,11 @@ async def test_mqtt_bridge_command_validation_and_failure_paths() -> None:
     await bridge._execute_write(REG_ACTIVE_POWER_SETPOINT, "not-a-number", source="test")
     coordinator.async_write_register.assert_not_called()
 
+    hass.async_create_background_task = lambda coro, name: coro.close()
     bridge._last_write[REG_ACTIVE_POWER_SETPOINT.name] = time.monotonic()
     await bridge._execute_write(REG_ACTIVE_POWER_SETPOINT, "80", source="test")
     coordinator.async_write_register.assert_not_called()
+    bridge._deferred.clear()
 
     coordinator.async_write_register.side_effect = RuntimeError("write failed")
     bridge._last_write.clear()
@@ -446,6 +448,7 @@ async def test_switch_entities_skip_refresh_when_write_returns_false() -> None:
         "scb",
         DeviceInfo(identifiers={("kostal_kore", "switch-shadow")}),
     )
+    coordinator.async_read_data = AsyncMock(return_value=coordinator.data)
     await shadow.async_turn_on()
     await shadow.async_turn_off()
     coordinator.async_request_refresh.assert_not_awaited()

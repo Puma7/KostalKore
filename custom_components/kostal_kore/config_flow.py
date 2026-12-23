@@ -11,7 +11,13 @@ from typing import TYPE_CHECKING, Any, Final, TypeAlias
 
 import voluptuous as vol
 from aiohttp.client_exceptions import ClientError, ContentTypeError
-from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigEntryState,
+    ConfigFlow,
+    OperationNotAllowed,
+    OptionsFlow,
+)
 from homeassistant.const import CONF_BASE, CONF_HOST, CONF_PASSWORD
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -63,6 +69,9 @@ DISCOVERY_MAX_AUTH_ATTEMPTS: Final[int] = 8
 
 # Modbus options constants
 DEFAULT_MODBUS_PROXY_PORT: Final[int] = 5502
+# A TCP port. asyncio raises OverflowError (not OSError) outside 0-65535, which
+# used to escape the proxy start and fail the whole entry setup.
+_PORT: Final = vol.All(vol.Coerce(int), vol.Range(min=1, max=65535))
 
 
 class NoDiscoveredInverterError(Exception):
@@ -86,6 +95,14 @@ class ConnectionCheckResult:
 DATA_SCHEMA: Final[vol.Schema] = vol.Schema(
     {
         vol.Optional(CONF_HOST, default=""): str,
+        vol.Required(CONF_PASSWORD): str,
+        vol.Optional(CONF_SERVICE_CODE): str,
+    }
+)
+
+# Reauth keeps the host of the entry, so the form only asks for credentials.
+REAUTH_SCHEMA: Final[vol.Schema] = vol.Schema(
+    {
         vol.Required(CONF_PASSWORD): str,
         vol.Optional(CONF_SERVICE_CODE): str,
     }
@@ -162,7 +179,7 @@ def _options_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Optional(
                 CONF_MODBUS_PORT,
                 default=defaults.get(CONF_MODBUS_PORT, DEFAULT_MODBUS_PORT),
-            ): int,
+            ): _PORT,
             vol.Optional(
                 CONF_MODBUS_UNIT_ID,
                 default=defaults.get(CONF_MODBUS_UNIT_ID, DEFAULT_MODBUS_UNIT_ID),
@@ -182,7 +199,7 @@ def _options_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Optional(
                 CONF_MODBUS_PROXY_PORT,
                 default=defaults.get(CONF_MODBUS_PROXY_PORT, DEFAULT_MODBUS_PROXY_PORT),
-            ): int,
+            ): _PORT,
             vol.Optional(
                 CONF_MODBUS_PROXY_BIND,
                 default=defaults.get(CONF_MODBUS_PROXY_BIND, DEFAULT_MODBUS_PROXY_BIND),
@@ -202,7 +219,7 @@ def _options_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Optional(
                 CONF_KSEM_PORT,
                 default=defaults.get(CONF_KSEM_PORT, DEFAULT_KSEM_PORT),
-            ): int,
+            ): _PORT,
             vol.Optional(
                 CONF_KSEM_UNIT_ID,
                 default=defaults.get(CONF_KSEM_UNIT_ID, DEFAULT_KSEM_UNIT_ID),
@@ -724,52 +741,74 @@ class KostalPlenticoreConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_reauth(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Handle re-authentication requests."""
+        """Start re-authentication after the inverter rejected the password.
+
+        Home Assistant calls this when setup or a coordinator raises
+        ``ConfigEntryAuthFailed``; ``user_input`` is the entry's stored data.
+        """
         return await self.async_step_reauth_confirm()
 
     async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Confirm re-authentication and update stored credentials."""
+        """Ask for the new password, store it and reload the entry."""
         errors: dict[str, str] = {}
+        entry_id = self.context.get("entry_id")
+        existing_entry = (
+            self.hass.config_entries.async_get_entry(entry_id) if entry_id else None
+        )
 
         if user_input is not None:
             auth_input = _sanitize_auth_input(user_input)
-            # Reauth must use the existing host to prevent accidental rebinding
-            entry_id = self.context.get("entry_id")
-            existing_entry = (
-                self.hass.config_entries.async_get_entry(entry_id)
-                if entry_id
-                else None
-            )
-            if existing_entry and existing_entry.data.get(CONF_HOST):
-                auth_input[CONF_HOST] = existing_entry.data[CONF_HOST]
+            if existing_entry is not None:
+                # Reauth must use the existing host to prevent accidental rebinding
+                if existing_entry.data.get(CONF_HOST):
+                    auth_input[CONF_HOST] = existing_entry.data[CONF_HOST]
+                # An empty service code keeps the stored one, so a password
+                # change does not silently drop installer access.
+                stored_code = existing_entry.data.get(CONF_SERVICE_CODE)
+                if stored_code and CONF_SERVICE_CODE not in auth_input:
+                    auth_input[CONF_SERVICE_CODE] = stored_code
 
             try:
                 connection_result = await resolve_connection_safe(self.hass, auth_input)
             except Exception as err:
                 errors = _handle_config_flow_error(err, "reauth")
+                # The form has no host field to show a host error on.
+                if CONF_HOST in errors:
+                    errors[CONF_BASE] = errors.pop(CONF_HOST)
             else:
                 if existing_entry is not None:
+                    # Only the credentials change: the title may be the user's.
                     self.hass.config_entries.async_update_entry(
                         existing_entry,
-                        title=connection_result.hostname,
                         data=_build_entry_data(auth_input, connection_result),
                     )
                     from .startup_trace import async_request_config_reload
 
-                    await async_request_config_reload(
-                        self.hass,
-                        existing_entry.entry_id,
-                        source="config_flow:reauth_successful",
-                        title=existing_entry.title,
-                    )
+                    try:
+                        await async_request_config_reload(
+                            self.hass,
+                            existing_entry.entry_id,
+                            source="config_flow:reauth_successful",
+                            title=existing_entry.title,
+                        )
+                    except OperationNotAllowed as err:
+                        _LOGGER.error("Reload after re-authentication failed: %s", err)
+                    if existing_entry.state is ConfigEntryState.FAILED_UNLOAD:
+                        # The old runtime stays; only a restart replaces it.
+                        return self.async_abort(reason="reauth_restart_required")
                 return self.async_abort(reason="reauth_successful")
 
         return self.async_show_form(
             step_id="reauth_confirm",
-            data_schema=DATA_SCHEMA,
+            data_schema=REAUTH_SCHEMA,
             errors=errors,
+            description_placeholders={
+                "host": str(existing_entry.data.get(CONF_HOST, ""))
+                if existing_entry is not None
+                else "",
+            },
         )
 
 

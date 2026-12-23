@@ -37,7 +37,8 @@
         "abort": {
             "already_configured": "Gerät ist bereits konfiguriert",
             "reconfigure_successful": "Die Neukonfiguration war erfolgreich",
-            "reauth_successful": "Die erneute Authentifizierung war erfolgreich"
+            "reauth_successful": "Die erneute Authentifizierung war erfolgreich",
+            "reauth_restart_required": "Die neuen Zugangsdaten sind gespeichert, die Integration ließ sich aber nicht neu laden. Starte Home Assistant neu."
         },
         "error": {
             "cannot_connect": "Fehler beim Verbinden",
@@ -52,9 +53,8 @@
         },
         "step": {
             "reauth_confirm": {
-                "description": "Gib deine Zugangsdaten erneut ein. Der Host aus der bestehenden Konfiguration wird verwendet.",
+                "description": "Der Wechselrichter {host} hat das gespeicherte Passwort abgelehnt. Gib das aktuelle Passwort der Weboberfläche des Wechselrichters ein. Lass den Servicecode leer, um den gespeicherten zu behalten.",
                 "data": {
-                    "host": "Host/IP (schreibgeschützt, verwendet den bestehenden Eintrag)",
                     "password": "Passwort",
                     "service_code": "Servicecode"
                 }
