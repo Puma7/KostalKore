@@ -37,7 +37,8 @@
         "abort": {
             "already_configured": "Gerät ist bereits konfiguriert",
             "reconfigure_successful": "Die Neukonfiguration war erfolgreich",
-            "reauth_successful": "Die erneute Authentifizierung war erfolgreich"
+            "reauth_successful": "Die erneute Authentifizierung war erfolgreich",
+            "reauth_restart_required": "Die neuen Zugangsdaten sind gespeichert, die Integration ließ sich aber nicht neu laden. Starte Home Assistant neu."
         },
         "error": {
             "cannot_connect": "Fehler beim Verbinden",

@@ -365,6 +365,7 @@ class Plenticore:
             )
             # Older versions raised a repair issue instead; the reauth
             # flow supersedes it.
+            clear_issue(self.hass, "auth_failed")  # legacy unscoped ID
             clear_issue(self.hass, "auth_failed", entry_id=self.config_entry.entry_id)
             raise ConfigEntryAuthFailed(
                 f"Inverter {self.host} rejected the stored credentials"
@@ -430,6 +431,7 @@ class Plenticore:
             )
             for prewarm_result in prewarm_results:
                 if isinstance(prewarm_result, Exception):
+                    await _async_raise_on_auth_failure(self, prewarm_result)
                     _LOGGER.debug(
                         "Capability cache prewarm failed (non-fatal): %s",
                         prewarm_result,
@@ -494,6 +496,7 @@ class Plenticore:
             self.available_modules = [m.id for m in modules]
             _LOGGER.debug("Available modules: %s", self.available_modules)
         except (ApiException, ClientError, TimeoutError) as err:
+            await _async_raise_on_auth_failure(self, err)
             _LOGGER.warning("Could not get available modules: %s. Using default assumption.", err)
             # Fallback to defaults if modules can't be fetched (older firmware?)
             self.available_modules = list(DEFAULT_AVAILABLE_MODULES)
@@ -517,6 +520,7 @@ class Plenticore:
                 }
             )
         except (ApiException, ClientError, TimeoutError, asyncio.TimeoutError, KeyError) as err:
+            await _async_raise_on_auth_failure(self, err)
             _LOGGER.error("Could not fetch device metadata: %s", err)
             # Set default device info to prevent setup failure
             self._set_default_device_info()
@@ -617,6 +621,11 @@ class DataUpdateCoordinatorMixin:
         """Read data from Plenticore."""
         if (client := self._plenticore.client) is None:
             return None
+        try:
+            _raise_if_credentials_rejected(self._plenticore)
+        except ConfigEntryAuthFailed as err:
+            _LOGGER.debug("Not reading %s:%s: %s", module_id, data_id, err)
+            return None
 
         try:
             data = await client.get_setting_values({module_id: [data_id]})
@@ -660,6 +669,7 @@ class DataUpdateCoordinatorMixin:
         """Write settings back to Plenticore."""
         if (client := self._plenticore.client) is None:
             return False
+        _raise_if_credentials_rejected(self._plenticore)
 
         _LOGGER.debug(
             "Setting value for %s in module %s to %s", self.name, module_id, value

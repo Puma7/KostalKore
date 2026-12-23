@@ -19,6 +19,7 @@ from custom_components.kostal_kore.modbus_registers import (
     ModbusRegister,
     RegisterGroup,
 )
+from custom_components.kostal_kore.pymodbus_compat import UNIT_ID_KEYWORD
 
 
 def _reg(
@@ -102,6 +103,7 @@ async def test_run_test_success_warnings_and_error_paths(capsys) -> None:
     }
 
     async def _read_holding_registers(*, address: int, count: int, **unit_id: int):
+        assert unit_id == {UNIT_ID_KEYWORD: 71}
         if address == 16:
             raise RuntimeError("broken register")
         return responses[address]
@@ -148,6 +150,7 @@ async def test_run_test_unexpected_endianness_and_clean_success_summary(capsys) 
     }
 
     async def _warning_reads(*, address: int, count: int, **unit_id: int):
+        assert unit_id == {UNIT_ID_KEYWORD: 71}
         return warning_responses[address]
 
     warning_client = SimpleNamespace(
@@ -173,6 +176,7 @@ async def test_run_test_unexpected_endianness_and_clean_success_summary(capsys) 
     }
 
     async def _ok_reads(*, address: int, count: int, **unit_id: int):
+        assert unit_id == {UNIT_ID_KEYWORD: 71}
         if address == 5:
             raise RuntimeError("endianness failed")
         return ok_responses[address]
@@ -206,6 +210,7 @@ async def test_run_test_unexpected_endianness_and_clean_success_summary(capsys) 
     }
 
     async def _default_reads(*, address: int, count: int, **unit_id: int):
+        assert unit_id == {UNIT_ID_KEYWORD: 71}
         return default_responses[address]
 
     default_client = SimpleNamespace(
@@ -231,6 +236,7 @@ async def test_run_test_unexpected_endianness_and_clean_success_summary(capsys) 
     }
 
     async def _little_reads(*, address: int, count: int, **unit_id: int):
+        assert unit_id == {UNIT_ID_KEYWORD: 71}
         return little_responses[address]
 
     little_client = SimpleNamespace(

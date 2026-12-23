@@ -11,7 +11,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Final
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import ATTR_RESTORED, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -169,12 +169,14 @@ def _plan_entity_rebinds(
 ) -> list[_EntityRebind]:
     """Work out every rebind and reject unique_id clashes before any change."""
     registry = er.async_get(hass)
+    # unique_ids are only unique per domain: a sensor and a number may share one.
     target_by_unique_id = {
-        entity_entry.unique_id: entity_entry
+        (entity_entry.domain, entity_entry.unique_id): entity_entry
         for entity_entry in er.async_entries_for_config_entry(registry, target_entry_id)
         if entity_entry.unique_id
     }
     plan: list[_EntityRebind] = []
+    planned: dict[tuple[str, str], str] = {}
     for source_entity in er.async_entries_for_config_entry(registry, source_entry_id):
         new_unique_id: str | None = None
         duplicate_entity_id: str | None = None
@@ -184,7 +186,14 @@ def _plan_entity_rebinds(
             )
             if unique_id != source_entity.unique_id:
                 new_unique_id = unique_id
-            duplicate = target_by_unique_id.get(unique_id)
+            key = (source_entity.domain, unique_id)
+            if key in planned:
+                raise HomeAssistantError(
+                    f"'{planned[key]}' and '{source_entity.entity_id}' would both get "
+                    f"unique id '{unique_id}'. Nothing was changed."
+                )
+            planned[key] = source_entity.entity_id
+            duplicate = target_by_unique_id.get(key)
             if duplicate is not None and duplicate.entity_id != source_entity.entity_id:
                 duplicate_entity_id = duplicate.entity_id
             # HA indexes entities by (domain, platform, unique_id). A KORE row
@@ -205,19 +214,44 @@ def _plan_entity_rebinds(
 async def _async_release_source_entities(
     hass: HomeAssistant,
     source_entry_id: str,
-    plan: list[_EntityRebind],
-) -> None:
+    target_entry_id: str,
+) -> list[_EntityRebind]:
     """Unload the legacy entry so HA lets its entities change platform.
 
     ``async_update_entity_platform`` refuses entities that have a state other
     than ``unknown``. Unloading leaves an ``unavailable`` placeholder flagged
     ``restored`` for each enabled entity; drop those so the rebind can run.
     The KORE reload afterwards writes the real state under the same entity_id.
+
+    Returns the plan to apply. It is worked out again after the unload, because
+    the registry may have changed while that was awaited; callers apply it
+    without awaiting anything in between. If the migration cannot go on, the
+    legacy entry is loaded again.
     """
+    source_entry = hass.config_entries.async_get_entry(source_entry_id)
+    was_loaded = (
+        source_entry is not None and source_entry.state is ConfigEntryState.LOADED
+    )
     if not await hass.config_entries.async_unload(source_entry_id):
         raise HomeAssistantError(
             "The legacy entry could not be unloaded; no entities were migrated."
         )
+    try:
+        plan = _plan_entity_rebinds(hass, source_entry_id, target_entry_id)
+        placeholders = _restored_placeholders(hass, plan)
+    except HomeAssistantError:
+        if was_loaded:
+            await hass.config_entries.async_setup(source_entry_id)
+        raise
+    for entity_id in placeholders:
+        hass.states.async_remove(entity_id)
+    return plan
+
+
+def _restored_placeholders(
+    hass: HomeAssistant, plan: list[_EntityRebind]
+) -> list[str]:
+    """Return the placeholder states to drop; raise if an entity is still live."""
     placeholders: list[str] = []
     for step in plan:
         state = hass.states.get(step.entity_id)
@@ -229,8 +263,7 @@ async def _async_release_source_entities(
                 "legacy entry; no entities were migrated."
             )
         placeholders.append(step.entity_id)
-    for entity_id in placeholders:
-        hass.states.async_remove(entity_id)
+    return placeholders
 
 
 def _async_apply_entity_rebinds(
@@ -256,6 +289,31 @@ def _async_apply_entity_rebinds(
                 UNDEFINED if step.new_unique_id is None else step.new_unique_id
             ),
         )
+
+
+async def _async_reload_target(
+    hass: HomeAssistant, target_entry: ConfigEntry, *, source: str
+) -> None:
+    """Reload KORE after registry changes; do not report success if it stays down."""
+    from .startup_trace import async_request_config_reload
+
+    if await async_request_config_reload(
+        hass,
+        target_entry.entry_id,
+        source=f"legacy_migration:{source}",
+        title=target_entry.title,
+    ):
+        return
+    if target_entry.state is ConfigEntryState.SETUP_RETRY:
+        _LOGGER.warning(
+            "The migration is complete, but the inverter does not answer yet; "
+            "Home Assistant retries the KORE setup by itself."
+        )
+        return
+    raise HomeAssistantError(
+        "The migration is complete, but KORE could not be loaded again. "
+        "Restart Home Assistant and check the log."
+    )
 
 
 def _select_source_entry(
@@ -359,7 +417,7 @@ def discover_legacy_duplicate_entity_pairs(
         er.async_entries_for_config_entry(entity_registry, target_entry.entry_id)
     )
     target_by_unique_id = {
-        entity_entry.unique_id: entity_entry
+        (entity_entry.domain, entity_entry.unique_id): entity_entry
         for entity_entry in target_entities
         if entity_entry.unique_id
     }
@@ -373,7 +431,9 @@ def discover_legacy_duplicate_entity_pairs(
             source_entry.entry_id,
             target_entry.entry_id,
         )
-        duplicate_target_entity = target_by_unique_id.get(rewritten_unique_id)
+        duplicate_target_entity = target_by_unique_id.get(
+            (source_entity.domain, rewritten_unique_id)
+        )
         if (
             duplicate_target_entity is None
             or duplicate_target_entity.entity_id == source_entity.entity_id
@@ -435,7 +495,9 @@ async def adopt_legacy_entity_ids(
     result.migrated_devices = len(source_devices)
 
     if not dry_run:
-        await _async_release_source_entities(hass, source_entry.entry_id, plan)
+        plan = await _async_release_source_entities(
+            hass, source_entry.entry_id, target_entry.entry_id
+        )
         result.unloaded_source_entry = True
         _async_apply_entity_rebinds(hass, plan, target_entry.entry_id)
         for source_device in source_devices:
@@ -445,14 +507,6 @@ async def adopt_legacy_entity_ids(
                 source_device,
                 target_entry.entry_id,
             )
-        from .startup_trace import async_request_config_reload
-
-        await async_request_config_reload(
-            hass,
-            target_entry.entry_id,
-            source="legacy_migration:adopt_legacy_entity_ids",
-            title=target_entry.title,
-        )
 
     _LOGGER.info(
         "Legacy entity-id adopt %s: source=%s target=%s entities=%d devices=%d duplicates_removed=%d",
@@ -463,6 +517,8 @@ async def adopt_legacy_entity_ids(
         result.migrated_devices,
         result.removed_target_duplicates,
     )
+    if not dry_run:
+        await _async_reload_target(hass, target_entry, source="adopt_legacy_entity_ids")
     return result
 
 
@@ -493,10 +549,13 @@ async def migrate_legacy_plenticore_entry(
     merged_data = _merge_entry_data(target_entry, source_entry)
     merged_options = _merge_options(target_entry, source_entry)
     _preflight_devices(hass, source_entry.entry_id, target_entry.entry_id)
-    plan = _plan_entity_rebinds(hass, source_entry.entry_id, target_entry.entry_id)
+    # Reject a clash before the legacy entry is unloaded.
+    _plan_entity_rebinds(hass, source_entry.entry_id, target_entry.entry_id)
     # Unload before touching anything: HA only moves entities between
     # platforms while they are not loaded.
-    await _async_release_source_entities(hass, source_entry.entry_id, plan)
+    plan = await _async_release_source_entities(
+        hass, source_entry.entry_id, target_entry.entry_id
+    )
     hass.config_entries.async_update_entry(
         target_entry,
         title=source_entry.title,
@@ -532,14 +591,6 @@ async def migrate_legacy_plenticore_entry(
         )
     else:
         result.unloaded_source_entry = True
-    from .startup_trace import async_request_config_reload
-
-    await async_request_config_reload(
-        hass,
-        target_entry.entry_id,
-        source="legacy_migration:migrate_legacy_plenticore_entry",
-        title=target_entry.title,
-    )
 
     if result.migrated_entities == 0:
         _LOGGER.warning(
@@ -560,6 +611,7 @@ async def migrate_legacy_plenticore_entry(
         result.removed_source_entry,
         result.unloaded_source_entry,
     )
+    await _async_reload_target(hass, target_entry, source="migrate_legacy_plenticore_entry")
     return result
 
 
@@ -645,14 +697,6 @@ async def finalize_legacy_cleanup(
     result.removed_source_entry = (
         hass.config_entries.async_get_entry(source_entry.entry_id) is None
     )
-    from .startup_trace import async_request_config_reload
-
-    await async_request_config_reload(
-        hass,
-        target_entry.entry_id,
-        source="legacy_migration:finalize_legacy_cleanup",
-        title=target_entry.title,
-    )
 
     _LOGGER.info(
         "Legacy cleanup complete: source=%s target=%s removed_entities=%d detached_devices=%d removed_source=%s",
@@ -662,4 +706,5 @@ async def finalize_legacy_cleanup(
         result.detached_legacy_devices,
         result.removed_source_entry,
     )
+    await _async_reload_target(hass, target_entry, source="finalize_legacy_cleanup")
     return result

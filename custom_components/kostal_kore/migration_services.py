@@ -575,11 +575,23 @@ class _CopyLegacyHistoryTask(RecorderTask):
         try:
             summary = _copy_legacy_history_sync(instance, self.mappings)
         except Exception as err:  # handed to the awaiting caller
+            # Logged too: a caller cancelled in the meantime never sees it.
+            _LOGGER.exception("Copying the legacy history failed; nothing was changed")
+            self._evict_caches(instance)
             self.future.set_exception(err)
             return
-        finally:
-            _evict_recorder_metadata_caches(instance, self.mappings)
+        self._evict_caches(instance)
         self.future.set_result(summary)
+
+    def _evict_caches(self, instance: Recorder) -> None:
+        """Evict stale cache entries; a failure must not leave the caller waiting."""
+        try:
+            _evict_recorder_metadata_caches(instance, self.mappings)
+        except Exception:
+            _LOGGER.exception(
+                "Could not clear the recorder's metadata cache after the history "
+                "copy; restart Home Assistant so that new states are recorded"
+            )
 
 
 async def _async_run_history_copy(

@@ -11,7 +11,13 @@ from typing import TYPE_CHECKING, Any, Final, TypeAlias
 
 import voluptuous as vol
 from aiohttp.client_exceptions import ClientError, ContentTypeError
-from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigEntryState,
+    ConfigFlow,
+    OperationNotAllowed,
+    OptionsFlow,
+)
 from homeassistant.const import CONF_BASE, CONF_HOST, CONF_PASSWORD
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -768,6 +774,9 @@ class KostalPlenticoreConfigFlow(ConfigFlow, domain=DOMAIN):
                 connection_result = await resolve_connection_safe(self.hass, auth_input)
             except Exception as err:
                 errors = _handle_config_flow_error(err, "reauth")
+                # The form has no host field to show a host error on.
+                if CONF_HOST in errors:
+                    errors[CONF_BASE] = errors.pop(CONF_HOST)
             else:
                 if existing_entry is not None:
                     # Only the credentials change: the title may be the user's.
@@ -777,12 +786,18 @@ class KostalPlenticoreConfigFlow(ConfigFlow, domain=DOMAIN):
                     )
                     from .startup_trace import async_request_config_reload
 
-                    await async_request_config_reload(
-                        self.hass,
-                        existing_entry.entry_id,
-                        source="config_flow:reauth_successful",
-                        title=existing_entry.title,
-                    )
+                    try:
+                        await async_request_config_reload(
+                            self.hass,
+                            existing_entry.entry_id,
+                            source="config_flow:reauth_successful",
+                            title=existing_entry.title,
+                        )
+                    except OperationNotAllowed as err:
+                        _LOGGER.error("Reload after re-authentication failed: %s", err)
+                    if existing_entry.state is ConfigEntryState.FAILED_UNLOAD:
+                        # The old runtime stays; only a restart replaces it.
+                        return self.async_abort(reason="reauth_restart_required")
                 return self.async_abort(reason="reauth_successful")
 
         return self.async_show_form(

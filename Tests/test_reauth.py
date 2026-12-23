@@ -16,7 +16,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import ClientError
-from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
+from homeassistant.config_entries import (
+    SOURCE_REAUTH,
+    ConfigEntryState,
+    OperationNotAllowed,
+)
 from homeassistant.const import CONF_HOST, CONF_PASSWORD
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
@@ -77,15 +81,17 @@ async def test_wrong_password_at_setup_starts_reauth(
 ) -> None:
     """The entry ends in SETUP_ERROR (no retries) with a reauth flow open."""
     issue_id = f"{DOMAIN}_{mock_config_entry.entry_id}_auth_failed"
+    unscoped_id = f"{DOMAIN}_auth_failed"
     # An issue left behind by an older version is superseded by the reauth flow.
-    ir.async_create_issue(
-        hass,
-        DOMAIN,
-        issue_id,
-        is_fixable=False,
-        severity=ir.IssueSeverity.ERROR,
-        translation_key="auth_failed",
-    )
+    for old_issue_id in (issue_id, unscoped_id):
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            old_issue_id,
+            is_fixable=False,
+            severity=ir.IssueSeverity.ERROR,
+            translation_key="auth_failed",
+        )
     mock_plenticore_client.login.side_effect = AuthenticationException(400, "bad password")
     mock_config_entry.add_to_hass(hass)
 
@@ -96,6 +102,7 @@ async def test_wrong_password_at_setup_starts_reauth(
     assert mock_config_entry.reason is not None
     assert len(_reauth_flows(hass, mock_config_entry)) == 1
     assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
+    assert ir.async_get(hass).async_get_issue(DOMAIN, unscoped_id) is None
     assert mock_plenticore_client.login.await_count == 1
 
 
@@ -107,6 +114,8 @@ async def test_reauth_flow_stores_password_and_reloads(
     """Submitting the new password updates the entry and loads it."""
     mock_plenticore_client.login.side_effect = AuthenticationException(400, "bad password")
     mock_config_entry.add_to_hass(hass)
+    # Not the hostname the inverter reports, so an overwrite would show.
+    hass.config_entries.async_update_entry(mock_config_entry, title="My inverter")
     assert not await hass.config_entries.async_setup(mock_config_entry.entry_id)
     await hass.async_block_till_done()
     (flow,) = _reauth_flows(hass, mock_config_entry)
@@ -134,7 +143,7 @@ async def test_reauth_flow_stores_password_and_reloads(
         CONF_PASSWORD: "NewPassword",
     }
     assert mock_config_entry.data[CONF_PASSWORD] == "NewPassword"
-    assert mock_config_entry.title == "scb"
+    assert mock_config_entry.title == "My inverter"
     assert mock_config_entry.state is ConfigEntryState.LOADED
     mock_plenticore_client.login.assert_awaited_with("NewPassword", service_code=None)
     assert _reauth_flows(hass, mock_config_entry) == []
@@ -413,3 +422,104 @@ def test_repair_issues_are_not_fixable(hass: HomeAssistant) -> None:
         repairs.create_battery_capacity_unit_migration_issue(hass, entry_id="e")
     assert create_issue.call_count == 4
     assert all(call.kwargs["is_fixable"] is False for call in create_issue.call_args_list)
+
+
+# --- review follow-ups -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("error", "key"),
+    [
+        (TimeoutError(), "timeout"),
+        (ClientError("unreachable"), "cannot_connect"),
+        (ApiException("busy"), "cannot_connect"),
+    ],
+)
+async def test_reauth_shows_connection_errors_on_the_form(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry, error: Exception, key: str
+) -> None:
+    """The form has no host field, so a host error must be a base error."""
+    mock_config_entry.add_to_hass(hass)
+    result = await mock_config_entry.start_reauth_flow(hass)
+    with patch.object(
+        config_flow, "resolve_connection_safe", AsyncMock(side_effect=error)
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_PASSWORD: "NewPassword"}
+        )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": key}
+    assert mock_config_entry.data[CONF_PASSWORD] == "SecretPassword"
+
+
+async def test_reauth_does_not_report_success_when_the_old_runtime_stays(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry
+) -> None:
+    """An entry that cannot be unloaded keeps its rejected credentials."""
+    mock_config_entry.add_to_hass(hass)
+    result = await mock_config_entry.start_reauth_flow(hass)
+    mock_config_entry.mock_state(hass, ConfigEntryState.FAILED_UNLOAD)
+    with (
+        patch.object(
+            config_flow, "resolve_connection_safe", AsyncMock(return_value=_CONNECTION_OK)
+        ),
+        patch.object(
+            hass.config_entries,
+            "async_reload",
+            AsyncMock(side_effect=OperationNotAllowed("cannot be unloaded")),
+        ),
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_PASSWORD: "NewPassword"}
+        )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reauth_restart_required"
+    assert mock_config_entry.data[CONF_PASSWORD] == "NewPassword"
+
+
+async def test_no_direct_read_or_write_after_the_rejection(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry
+) -> None:
+    """Entity reads and writes must not repeat the rejected login either."""
+    plenticore = _plenticore(hass, mock_config_entry)
+    client = plenticore._client
+    client.get_setting_values = AsyncMock()
+    client.set_setting_values = AsyncMock()
+    plenticore._credentials_rejected = True
+    settings = _coordinator(
+        SettingDataUpdateCoordinator, hass, mock_config_entry, plenticore
+    )
+
+    assert await settings.async_read_data("devices:local", "Battery:MinSoc") is None
+    with pytest.raises(ConfigEntryAuthFailed):
+        await settings.async_write_data("devices:local", {"Battery:MinSoc": "10"})
+    client.get_setting_values.assert_not_awaited()
+    client.set_setting_values.assert_not_awaited()
+    await settings.async_shutdown()
+
+
+@pytest.mark.parametrize(
+    "request_name",
+    ["get_modules", "get_setting_values", "get_process_data", "get_settings"],
+)
+async def test_password_rejected_after_the_setup_login_starts_reauth(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_plenticore_client: MagicMock,
+    probe_login: AsyncMock,
+    request_name: str,
+) -> None:
+    """Modules, metadata and prewarm requests hand a rejection over to reauth."""
+    mock_plenticore_client.websession = MagicMock()
+    getattr(mock_plenticore_client, request_name).side_effect = AuthenticationException(
+        400, "bad password"
+    )
+    probe_login.side_effect = AuthenticationException(400, "bad password")
+    mock_config_entry.add_to_hass(hass)
+
+    assert not await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert mock_config_entry.state is ConfigEntryState.SETUP_ERROR
+    assert len(_reauth_flows(hass, mock_config_entry)) == 1
+    probe_login.assert_awaited_once()

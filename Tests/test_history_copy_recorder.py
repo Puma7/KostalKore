@@ -8,9 +8,11 @@ state or statistic for the target fail with ``FOREIGN KEY constraint failed``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import timedelta
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from homeassistant.components.recorder import Recorder
@@ -28,6 +30,7 @@ from pytest_homeassistant_custom_component.components.recorder.common import (
 )
 from sqlalchemy import select
 
+from custom_components.kostal_kore import migration_services
 from custom_components.kostal_kore.migration_services import _copy_legacy_history
 
 _OLD = "sensor.scb_home_consumption_from_pv"
@@ -168,3 +171,59 @@ async def test_copy_history_new_entity_cannot_inherit_freed_metadata_id(
     after = await recorder_mock.async_add_executor_job(_db_snapshot, recorder_mock)
     assert after["target_states"] == ["1", "10", "11"]
     assert after["states_meta"]["sensor.brand_new"] != after["states_meta"][_NEW]
+
+
+async def test_failed_cache_eviction_still_answers_the_caller(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The merge is committed, so its summary is returned and the failure logged."""
+    hass.states.async_set(_OLD, "1")
+    hass.states.async_set(_NEW, "10")
+    await async_wait_recording_done(hass)
+
+    with patch.object(
+        migration_services,
+        "_evict_recorder_metadata_caches",
+        side_effect=RuntimeError("eviction failed"),
+    ):
+        async with asyncio.timeout(10):
+            summary = await _copy_legacy_history(hass, mappings=[(_OLD, _NEW)])
+
+    assert summary.applied_mappings == 1
+    assert "restart Home Assistant" in caplog.text
+
+
+async def test_failed_merge_is_logged_and_raised(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A caller that was cancelled meanwhile never sees the error; the log does."""
+    with (
+        patch.object(
+            migration_services,
+            "_copy_legacy_history_sync",
+            side_effect=RuntimeError("merge failed"),
+        ),
+        pytest.raises(RuntimeError, match="merge failed"),
+    ):
+        async with asyncio.timeout(10):
+            await _copy_legacy_history(hass, mappings=[(_OLD, _NEW)])
+    assert "Copying the legacy history failed" in caplog.text
+
+
+async def test_queued_states_are_committed_before_the_merge(
+    recorder_mock: Recorder, hass: HomeAssistant
+) -> None:
+    """States still in the recorder queue are part of the merged history."""
+    hass.states.async_set(_OLD, "1")
+    hass.states.async_set(_NEW, "10")
+    hass.states.async_set(_NEW, "11")
+
+    await _copy_legacy_history(hass, mappings=[(_OLD, _NEW)])
+    await async_wait_recording_done(hass)
+
+    after = await recorder_mock.async_add_executor_job(_db_snapshot, recorder_mock)
+    assert after["target_states"] == ["1", "10", "11"]
