@@ -4,8 +4,9 @@ pytest-cov
 pytest-homeassistant-custom-component
 # 10.0.0 removed habluetooth.util.recover_adapter, which the plugin above patches
 # in every test. Home Assistant 2026.10 itself pins 7.1.2, but pip does not see
-# that pin. Drop this once the plugin supports habluetooth 10.
-habluetooth<10
+# that pin. Only where it is needed: on 3.12 it sends pip to releases that do not
+# build. Drop this once the plugin supports habluetooth 10.
+habluetooth<10; python_version >= "3.14"
 pytest-mock
 pytest-socket
 pytest-timeout
