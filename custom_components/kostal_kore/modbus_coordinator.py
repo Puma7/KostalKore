@@ -353,12 +353,16 @@ class ModbusDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self._client.connected:
             try:
                 await self._client.connect()
-                await self._client.detect_endianness()
+                # Before the read below, which can fail on the open connection:
+                # the next poll then no longer passes through here.
                 self._slow_tick = 5
                 self._last_slow_data = {}
                 self._proxy_observations.clear()
+                await self._client.detect_endianness()
                 _LOGGER.info("Modbus reconnected to %s", self._client.host)
-            except ModbusConnectionError as err:
+            except ModbusClientError as err:
+                # Not only a refused connection: the inverter can accept it and
+                # then answer the byte-order read with "busy".
                 raise UpdateFailed(f"Modbus connection lost: {err}") from err
 
         self._update_count += 1

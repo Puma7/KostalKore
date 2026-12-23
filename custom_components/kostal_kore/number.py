@@ -63,6 +63,18 @@ LEGACY_SETTING_ALIASES: Final[dict[str, str]] = {
     SettingId.BATTERY_LIMIT_FALLBACK_DISCHARGE_POWER: "Battery:MaxDischargePowerFallback",
     SettingId.BATTERY_LIMIT_FALLBACK_TIME: SettingId.BATTERY_TIME_UNTIL_FALLBACK,
 }
+# Settings that current firmware reports under another name than the one KORE
+# was written for. The entity uses the device's name only if the inverter does
+# not offer the original one, so existing entities keep their unique ID.
+RENAMED_SETTING_ALIASES: Final[dict[str, str]] = {
+    "Battery:Winter:MinSocRel": "Battery:Winter:MinSoC",
+    "Battery:Esb:MinSocRel": "Battery:Esb:MinSoC",
+    "Battery:Esb:StartSocRel": "Battery:Esb:StartSoC",
+    "Battery:ComMonitorTime": "Battery:ComMonitor:Time",
+    "EnergyManagement:BatCtrlPowerOffset": "EnergyMgmt:BatCtrl:PowerOffset",
+    "EnergyManagement:LimitGridSupply": "EnergyMgmt:LimitGridSupply",
+    "EnergyManagement:SmartControlFallbackMaxTime": "EnergyMgmt:SmartControl:FallbackMaxTime",
+}
 LEGACY_SETTING_REVERSE: Final[dict[str, str]] = {
     v: k for k, v in LEGACY_SETTING_ALIASES.items()
 }
@@ -1351,6 +1363,14 @@ async def async_setup_entry(
                     legacy_id,
                     description.name,
                 )
+        renamed_id = RENAMED_SETTING_ALIASES.get(str(description.data_id))
+        if renamed_id is not None:
+            offered = {
+                setting.id
+                for setting in available_settings_data.get(description.module_id, ())
+            }
+            if description.data_id not in offered and renamed_id in offered:
+                description_to_use = replace(description, data_id=renamed_id)
         if not is_rest_write_supported_target(str(description_to_use.data_id)):
             _LOGGER.debug(
                 "Skipping REST number %s (%s) because it is Modbus-only",

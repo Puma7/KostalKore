@@ -11,7 +11,8 @@ Architecture:
                                                               any MQTT client
 
 Traffic flow control:
-    - Rate limiting: max 1 write command per register per second
+    - Rate limiting: max 1 write command per register per second; of the
+      commands that arrive faster, the newest is written once the second is over
     - Command queue: serialized writes prevent concurrent Modbus access
     - Source tracking: every command is logged with source identification
     - Admin protection: modbus_enable, unit_id, byte_order are read-only via MQTT
@@ -20,7 +21,7 @@ Topic structure:
     {prefix}/{id}/modbus/state                    → full JSON snapshot (5s)
     {prefix}/{id}/modbus/register/{name}          → individual register value
     {prefix}/{id}/modbus/command/{name}            → write command (inbound)
-    {prefix}/{id}/modbus/available                 → online/offline (LWT)
+    {prefix}/{id}/modbus/available                 → online/offline (see _run_publisher)
     {prefix}/{id}/modbus/config                    → register metadata (retained)
 
     Simplified proxy topics for evcc/iobroker:
@@ -94,6 +95,14 @@ _RETRY_MAX_DELAY: Final[float] = 300.0
 
 RATE_LIMIT_SECONDS: Final[float] = 1.0
 
+# Documented value range of the SoC limits, the same as the number entities.
+# Power values are deliberately not range-checked: the inverter limits them.
+_SOC_RANGE: Final[tuple[float, float]] = (5.0, 100.0)
+_VALUE_RANGES: Final[dict[str, tuple[float, float]]] = {
+    REG_BAT_MIN_SOC.name: _SOC_RANGE,
+    REG_BAT_MAX_SOC.name: _SOC_RANGE,
+}
+
 PROXY_COMMAND_MAP: Final[dict[str, ModbusRegister]] = {
     "battery_charge": REG_BAT_CHARGE_DC_ABS_POWER,
     "battery_min_soc": REG_BAT_MIN_SOC,
@@ -134,8 +143,14 @@ class KostalMqttBridge:
         self._unsub_coordinator: Any = None
         self._started = False
         self._last_write: dict[str, float] = {}
+        # Newest command per register that arrived within the rate limit, and
+        # the task that writes it once the limit allows.
+        self._deferred: dict[str, tuple[ModbusRegister, Any, str]] = {}
+        self._deferred_tasks: dict[str, asyncio.Task[None]] = {}
         self._write_lock = asyncio.Lock()
         self._publish_task: asyncio.Task[None] | None = None
+        self._publish_requested: bool = False
+        self._published_online: bool = True
         self._start_retry_task: asyncio.Task[None] | None = None
         self._start_attempted: bool = False
         self._command_count: int = 0
@@ -243,6 +258,7 @@ class KostalMqttBridge:
                 self._hass, f"{self._topic_base}/available", "online", QOS, retain=True,
             )
             self._started = True
+            self._published_online = True
         except asyncio.CancelledError:
             # Unload/cancel during a retry attempt: undo any partial wiring so no
             # stale subscriptions stay attached to a coordinator being torn down.
@@ -268,6 +284,10 @@ class KostalMqttBridge:
             "MQTT proxy bridge started – publishing to %s/# and %s/#",
             self._topic_base, self._proxy_base,
         )
+        if not self._inverter_reachable:
+            # The coordinator reports a failure only once, so a bridge that
+            # starts during an outage has to correct "online" itself.
+            self._on_coordinator_update()
         return True
 
     def _rollback_partial_start(self) -> None:
@@ -421,6 +441,19 @@ class KostalMqttBridge:
             unsub()
         self._unsub_command.clear()
 
+        # A command still waiting for its rate-limit slot must not reach the
+        # inverter after the bridge has gone offline.
+        self._deferred.clear()
+        for task in list(self._deferred_tasks.values()):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                self._reraise_if_stop_cancelled()
+            except Exception:  # defensive: teardown must never raise
+                pass
+        self._deferred_tasks.clear()
+
         if _has_mqtt(self._hass):
             from homeassistant.components import mqtt
 
@@ -441,12 +474,40 @@ class KostalMqttBridge:
         """Called by the coordinator after each poll cycle."""
         if not self._started:
             return
-        data = self._coordinator.data
-        if data is None:
+        if self._coordinator.data is None and self._inverter_reachable == self._published_online:
             return
-        if self._publish_task is not None and not self._publish_task.done():
-            self._publish_task.cancel()
-        self._publish_task = self._hass.async_create_task(self._publish_data(data))
+        # Let a running publish finish: cancelling it on every poll would never
+        # reach the proxy topics, which come last, on a slow broker.
+        self._publish_requested = True
+        if self._publish_task is None or self._publish_task.done():
+            self._publish_task = self._hass.async_create_task(self._run_publisher())
+
+    @property
+    def _inverter_reachable(self) -> bool:
+        return self._coordinator.last_update_success is not False
+
+    async def _run_publisher(self) -> None:
+        """Publish the newest poll until no newer one has arrived.
+
+        ``available`` follows the Modbus polls: ``offline`` while they fail,
+        ``online`` again with the first good one, and ``offline`` on unload.
+        It is not an MQTT last will (Home Assistant owns the connection), so it
+        stays ``online`` when Home Assistant itself crashes.
+        """
+        while self._publish_requested:
+            self._publish_requested = False
+            reachable = self._inverter_reachable
+            if reachable != self._published_online and _has_mqtt(self._hass):
+                from homeassistant.components import mqtt
+
+                await mqtt.async_publish(  # type: ignore[attr-defined,unused-ignore]
+                    self._hass, f"{self._topic_base}/available",
+                    "online" if reachable else "offline", QOS, retain=True,
+                )
+                self._published_online = reachable
+            data = self._coordinator.data
+            if reachable and data is not None:
+                await self._publish_data(data)
 
     async def _publish_data(self, data: dict[str, Any]) -> None:
         """Publish register values and simplified proxy topics."""
@@ -715,6 +776,20 @@ class KostalMqttBridge:
         self._log_audit_rejection(reg.name, value, "rejected_reg_1038_owner", source)
         return True
 
+    def _reject_if_soc_controller_active(self, reg: ModbusRegister, source: str) -> bool:
+        """Log and return True if the SoC controller drives the battery registers."""
+        ctrl = self._soc_controller
+        if (reg.name not in self._BATTERY_REG_NAMES or ctrl is None
+                or not getattr(ctrl, "active", False)):
+            return False
+        _LOGGER.warning(
+            "MQTT command rejected: %s (SoC Controller active, target=%.0f%%). "
+            "Stop the SoC Controller first. (source: %s)",
+            reg.name, ctrl.target_soc or 0, source,
+        )
+        self._log_audit_rejection(reg.name, None, "rejected_soc_active", source)
+        return True
+
     async def _execute_write(self, reg: ModbusRegister, payload: str, source: str) -> None:
         """Validate, rate-limit, arbitrate, and execute a register write."""
         # --- Validate BEFORE consuming the rate-limit slot ---
@@ -727,17 +802,8 @@ class KostalMqttBridge:
             self._log_audit_rejection(reg.name, None, "rejected_installer", source)
             return
 
-        # SoC controller arbitration for battery registers
-        if reg.name in self._BATTERY_REG_NAMES:
-            ctrl = self._soc_controller
-            if ctrl is not None and getattr(ctrl, "active", False):
-                _LOGGER.warning(
-                    "MQTT command rejected: %s (SoC Controller active, target=%.0f%%). "
-                    "Stop the SoC Controller first. (source: %s)",
-                    reg.name, ctrl.target_soc or 0, source,
-                )
-                self._log_audit_rejection(reg.name, None, "rejected_soc_active", source)
-                return
+        if self._reject_if_soc_controller_active(reg, source):
+            return
 
         if self._reject_if_reg_1038_owned(reg, None, source):
             return
@@ -780,12 +846,63 @@ class KostalMqttBridge:
                 self._log_audit_rejection(reg.name, None, "rejected_validation", "NaN/Inf")
                 return
 
-            # --- Rate-limit AFTER validation passes ---
-            if not self._check_rate_limit(reg.name):
-                self._rate_limited_count += 1
-                self._log_audit_rejection(reg.name, value, "rejected_rate", source)
+            bounds = _VALUE_RANGES.get(reg.name)
+            if bounds is not None and not bounds[0] <= value <= bounds[1]:
+                _LOGGER.warning(
+                    "MQTT command rejected: %s = %s is outside %g..%g (source: %s)",
+                    reg.name, value, *bounds, source,
+                )
+                self._log_audit_rejection(reg.name, value, "rejected_validation", "out of range")
                 return
+        except Exception:
+            _LOGGER.exception(
+                "MQTT command for %s could not be validated (source: %s)", reg.name, source
+            )
+            return
 
+        # --- Rate-limit AFTER validation passes ---
+        # While a command waits, a newer one replaces it even if the slot has
+        # just become free: the older one must not be written last.
+        if reg.name in self._deferred or not self._check_rate_limit(reg.name):
+            self._defer_write(reg, value, source)
+            return
+        await self._write_value(reg, value, source)
+
+    def _defer_write(self, reg: ModbusRegister, value: Any, source: str) -> None:
+        """Keep the newest rate-limited command and write it when allowed."""
+        replaced = self._deferred.get(reg.name)
+        if replaced is not None:
+            self._rate_limited_count += 1
+            self._log_audit_rejection(
+                reg.name, replaced[1], "rejected_rate", f"{replaced[2]}: replaced by a newer command"
+            )
+        self._deferred[reg.name] = (reg, value, source)
+        task = self._deferred_tasks.get(reg.name)
+        if task is None or task.done():
+            self._deferred_tasks[reg.name] = self._hass.async_create_background_task(
+                self._deliver_deferred(reg.name),
+                name=f"kostal_kore_mqtt_deferred_{reg.name}",
+            )
+
+    async def _deliver_deferred(self, reg_name: str) -> None:
+        """Write the newest waiting command(s) of one register, one per slot."""
+        while reg_name in self._deferred:
+            last = self._last_write.get(reg_name)
+            if last is not None:
+                await asyncio.sleep(max(0.0, last + RATE_LIMIT_SECONDS - time.monotonic()))
+            command = self._deferred.pop(reg_name, None)
+            if command is None or not self._started:
+                return
+            # The situation may have changed while the command waited.
+            if self._reject_if_soc_controller_active(command[0], command[2]):
+                continue
+            self._last_write[reg_name] = time.monotonic()
+            await self._write_value(*command)
+
+    async def _write_value(self, reg: ModbusRegister, value: Any, source: str) -> None:
+        """Write one validated command that holds a rate-limit slot."""
+        slot = self._last_write.get(reg.name)
+        try:
             async with self._write_lock:
                 # Re-checked after the last await before the write: a feature
                 # that acquired REG 1038 while this command waited is seen here,
@@ -813,6 +930,9 @@ class KostalMqttBridge:
             await self._coordinator.async_request_refresh()
 
         except Exception as err:
+            # Nothing was written, so a repeat need not wait for the slot.
+            if slot is not None and self._last_write.get(reg.name) == slot:
+                del self._last_write[reg.name]
             if is_transient_failure(err):
                 # The coordinator already logged the refused write; it heals on
                 # its own (busy, the nightly "Server device failure").

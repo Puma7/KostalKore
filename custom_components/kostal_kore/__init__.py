@@ -103,6 +103,12 @@ SETUP_TIMEOUT_SECONDS: Final[float] = 90.0
 UNLOAD_TIMEOUT_SECONDS: Final[float] = 5.0
 EVENT_POLL_INTERVAL_SECONDS: Final[int] = 30
 
+# Wait before Modbus is probed again after a failed setup, per entry ID. Kept
+# outside the entry store because it must survive the reload.
+DATA_MODBUS_RECOVERY: Final[str] = "kostal_kore_modbus_recovery"
+MODBUS_RECOVERY_INITIAL_DELAY: Final[float] = 30.0
+MODBUS_RECOVERY_MAX_DELAY: Final[float] = 1800.0
+
 # Performance metrics constants
 MEMORY_CLEANUP_MAX_MS: Final[int] = 3000
 
@@ -324,9 +330,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: PlenticoreConfigEntry) -
             _LOGGER.info("Modbus TCP connected to %s:%s", host, port)
         except Exception as err:
             _LOGGER.warning(
-                "Modbus TCP setup failed: %s (REST API still active)", err
+                "Modbus TCP setup failed: %s (REST API still active, "
+                "retrying in the background)", err
+            )
+            await _await_cleanup_step(
+                "Modbus coordinator shutdown", modbus_coordinator.async_shutdown()
             )
             modbus_coordinator = None
+            _schedule_modbus_recovery(hass, entry, request_scheduler)
+        else:
+            hass.data.get(DATA_MODBUS_RECOVERY, {}).pop(entry.entry_id, None)
         trace.phase_end(
             "modbus",
             connected=modbus_coordinator is not None,
@@ -827,6 +840,48 @@ async def _await_cleanup_step(
         _LOGGER.warning("%s timed out after %.1fs during unload", label, timeout)
     except Exception as err:  # pragma: no cover - defensive logging
         _LOGGER.debug("%s failed during unload: %s", label, err)
+
+
+def _schedule_modbus_recovery(
+    hass: HomeAssistant,
+    entry: PlenticoreConfigEntry,
+    request_scheduler: RequestScheduler,
+) -> None:
+    """Reload the entry once Modbus answers after a failed setup.
+
+    Everything built on Modbus (entities, MQTT bridge, proxy) is created during
+    setup, so it takes a reload to bring it back. The wait survives that reload
+    in ``hass.data`` and keeps growing, so an inverter that answers the probe but
+    fails the setup again does not cause a reload loop.
+    """
+    delays: dict[str, float] = hass.data.setdefault(DATA_MODBUS_RECOVERY, {})
+
+    async def _recover() -> None:
+        while True:
+            delay = delays.get(entry.entry_id, MODBUS_RECOVERY_INITIAL_DELAY)
+            delays[entry.entry_id] = min(delay * 2, MODBUS_RECOVERY_MAX_DELAY)
+            await asyncio.sleep(delay)
+            probe = KostalModbusClient(
+                host=entry.data[CONF_HOST],
+                port=entry.options.get(CONF_MODBUS_PORT, DEFAULT_MODBUS_PORT),
+                unit_id=entry.options.get(CONF_MODBUS_UNIT_ID, DEFAULT_MODBUS_UNIT_ID),
+                request_scheduler=request_scheduler,
+            )
+            try:
+                await probe.connect()
+                await probe.detect_endianness()
+            except Exception as err:
+                _LOGGER.debug("Modbus TCP still not available: %s", err)
+                continue
+            finally:
+                await probe.async_shutdown()
+            _LOGGER.info("Modbus TCP answers again, reloading the integration")
+            hass.config_entries.async_schedule_reload(entry.entry_id)
+            return
+
+    entry.async_create_background_task(
+        hass, _recover(), "kostal_kore_modbus_recovery"
+    )
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: PlenticoreConfigEntry) -> bool:

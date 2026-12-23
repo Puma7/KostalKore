@@ -711,8 +711,8 @@ class DataUpdateCoordinatorMixin:
                         "Write verification failed: " + "; ".join(mismatches)
                     )
                 if mismatches and not strict_verify:
-                    _LOGGER.debug(
-                        "Non-strict write verification mismatch for %s/%s: %s",
+                    _LOGGER.warning(
+                        "The inverter accepted a write but did not apply it to %s/%s: %s",
                         module_id,
                         list(value.keys()),
                         mismatches,
@@ -1193,6 +1193,8 @@ class SettingDataUpdateCoordinator(
         """Initialize with last-result fallback for 503 errors."""
         super().__init__(*args, **kwargs)
         self._last_result: Mapping[str, Mapping[str, str]] = {}
+        # For settings that several entities change bit by bit.
+        self.read_modify_write_lock = asyncio.Lock()
         # NEU: TTL-Stempel parallel zu _last_result, damit der 503-Fallback
         # nicht beliebig alte Settings weiterserviert (Konsistenz mit
         # ProcessDataUpdateCoordinator._stale_cache_usable).

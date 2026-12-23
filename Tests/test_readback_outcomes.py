@@ -31,7 +31,7 @@ def _limit_entity(coord, register=mod.REG_BAT_MAX_CHARGE_LIMIT):
     coord._commanded = None
     coord._revision = 0
     coord.async_write_register = AsyncMock(
-        side_effect=lambda _reg, value: _command(coord, value))
+        side_effect=lambda _reg, value, **_kwargs: _command(coord, value))
     coord.last_commanded = MagicMock(side_effect=lambda _name: coord._commanded)
     coord.command_revision = MagicMock(side_effect=lambda _name: coord._revision)
     return entity

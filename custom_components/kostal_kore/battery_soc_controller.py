@@ -159,13 +159,14 @@ class BatterySocController:
         if soc is not None:
             soc = max(SAFE_MIN_SOC, min(SAFE_MAX_SOC, soc))
 
-        self._target_soc = soc
-
         if soc is None:
+            self._target_soc = None
             await self._stop()
             return
 
+        # Claim the register first: a refused target must not be shown as set.
         acquire_reg_1038_or_raise(self._hass, self._entry_id, OWNER_SOC_CONTROLLER)
+        self._target_soc = soc
         try:
             _LOGGER.info("SoC Controller: target = %.0f%%", soc)
             await self._notify(
@@ -255,6 +256,9 @@ class BatterySocController:
         # would exit before any _write_charge call. True/False are set ONLY
         # after we actually wrote a charge / discharge command this cycle.
         was_charging: bool | None = None
+        # The direction belongs to one target: after a change, "at or past the
+        # target" in the old direction would end the session at once.
+        direction_target = self._target_soc
         consecutive_read_fails = 0
         consecutive_write_fails = 0
         try:
@@ -285,6 +289,9 @@ class BatterySocController:
                 consecutive_read_fails = 0
 
                 target = self._target_soc
+                if target != direction_target:
+                    direction_target = target
+                    was_charging = None
                 need_charge = current_soc < target
                 need_discharge = current_soc > target
 

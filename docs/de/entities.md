@@ -68,7 +68,7 @@ kann sein Wert unbekannt sein, da KORE diesen Sollwert nicht zyklisch ausliest.
 |---|---|---|---|
 | `controller_temp` | 98 | °C | Temperatur der Controller-Platine (PCB). Normal: 30-60°C. Warnung ab 70°C. Inverter drosselt ab ca. 75°C automatisch. |
 | `total_dc_power` | 100 | W | Gesamte DC-Eingangsleistung aller PV-Strings zusammen. Tagsüber positiv, nachts 0 oder leicht negativ. |
-| `em_state` | 104 | – | Zustand des Energiemanagers: 0x00=Idle, 0x02=Notladung, 0x08=Wintermodus Stufe 1, 0x10=Wintermodus Stufe 2. |
+| `em_state` | 104 | – | Zustand des Energiemanagers: 0x00=Idle, 0x02=Notladung, 0x08=Wintermodus Stufe 1, 0x10=Wintermodus Stufe 2. Andere Werte dokumentiert Kostal nicht; KORE zeigt sie als „Unknown EM State“ mit der Zahl. |
 | `home_from_battery` | 106 | W | Aktuelle Leistung die aus der Batterie ins Haus fließt. Nur bei Batterieentladung > 0. |
 | `home_from_grid` | 108 | W | Aktuelle Leistung die aus dem Netz ins Haus fließt (Netzbezug). 0 bei Autarkie. |
 | `home_from_pv` | 116 | W | Aktuelle Leistung die direkt von den PV-Modulen ins Haus fließt (Eigenverbrauch). |

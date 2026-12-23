@@ -313,11 +313,6 @@ EM_STATE_IDLE: Final[int] = 0
 EM_STATE_EMERGENCY_BATTERY_CHARGE: Final[int] = 2
 EM_STATE_WINTER_MODE_STEP_1: Final[int] = 8
 EM_STATE_WINTER_MODE_STEP_2: Final[int] = 16
-EM_STATE_WINTER_MODE_STEP_3: Final[int] = 32
-EM_STATE_SELF_CONSUMPTION: Final[int] = 64
-EM_STATE_PEAK_SHAVING: Final[int] = 128
-EM_STATE_EXPORT_LIMIT: Final[int] = 256
-EM_STATE_BATTERY_MANAGEMENT: Final[int] = 512
 
 
 def _safe_int_conversion(state: str) -> int | str:
@@ -393,6 +388,9 @@ class PlenticoreDataFormatter:
         INVERTER_STATE_MAINTENANCE: "Maintenance",
     }
 
+    # Only the values Kostal documents for register 104. Others do occur (32 has
+    # been seen on a G3), but their meaning is not published, so they are shown
+    # as "Unknown EM State <value>".
     EM_STATES: Final[dict[int, str]] = {
         EM_STATE_IDLE: "Idle",
         1: "n/a",
@@ -400,11 +398,6 @@ class PlenticoreDataFormatter:
         4: "n/a",
         EM_STATE_WINTER_MODE_STEP_1: "Winter Mode Step 1",
         EM_STATE_WINTER_MODE_STEP_2: "Winter Mode Step 2",
-        EM_STATE_WINTER_MODE_STEP_3: "Winter Mode Step 3",
-        EM_STATE_SELF_CONSUMPTION: "Self Consumption",
-        EM_STATE_PEAK_SHAVING: "Peak Shaving",
-        EM_STATE_EXPORT_LIMIT: "Export Limit",
-        EM_STATE_BATTERY_MANAGEMENT: "Battery Management",
     }
 
     @classmethod

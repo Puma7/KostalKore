@@ -250,20 +250,20 @@ kostal_kore/{SERIAL}/proxy/command/battery_max_soc   → Max SoC (%)
 | `.../modbus/state` | Full JSON with all register values |
 | `.../modbus/register/{name}` | Individual register value |
 | `.../modbus/command/{name}` | Write to any writable register |
-| `.../modbus/available` | `online` / `offline` |
+| `.../modbus/available` | `online` / `offline`: `offline`, solange der Wechselrichter über Modbus nicht antwortet und nachdem KORE entladen wurde. Kein MQTT-Last-Will: Stürzt Home Assistant ab, bleibt `online` stehen |
 | `.../modbus/config` | JSON metadata for discovery |
 
 ## Traffic Flow Control
 
 | Feature | Implementation |
 |---|---|
-| **Rate limiting** | Max 1 write per register per second |
+| **Rate limiting** | Höchstens 1 Schreibvorgang pro Register und Sekunde. Von schneller eintreffenden Befehlen wird der neueste geschrieben, sobald die Sekunde um ist |
 | **Command serialization** | Async lock prevents concurrent Modbus writes |
 | **Source tracking** | Every command logged with origin (proxy/evcc, mqtt/command) |
 | **Admin protection** | `modbus_enable`, `unit_id`, `byte_order` read-only via MQTT |
 | **Installer protection** | Batterie-Schreibregister (Wörter 1026–1045, 1280–1289) nur mit Service-Code |
 | **NaN/Infinity guard** | Rejected at MQTT, coordinator, and client layers |
-| **Value validation** | Type check + numeric conversion before write |
+| **Value validation** | Typprüfung und Umwandlung in eine Zahl vor dem Schreiben; Min-/Max-SoC nur innerhalb von 5..100 % |
 | **Write-Arbitration** | Batterie-Register blockiert wenn SoC-Controller aktiv |
 
 ## Write-Arbitration (Multi-Client-Schutz)
@@ -301,6 +301,14 @@ evcc schreibt REG 1034 ──► Proxy
 ### evcc Schreibfehler "Server Device Busy" (0x06)
 - Der SoC-Controller ist aktiv → setze `number.XXX_battery_target_soc` auf 0
 - Prüfe HA-Logs nach `REJECTED write` Meldungen
+
+### „Battery Max Charge Limit (Modbus)“ lässt sich nicht setzen
+- *Block Battery Charging*, der Grid Feed-In Optimizer, der SoC-Controller oder der Batterietest steuert
+  gerade Register 1038. Die Fehlermeldung nennt die Funktion; schalte sie zuerst aus.
+
+### Modbus war beim Start von Home Assistant nicht erreichbar
+- KORE prüft Modbus im Hintergrund weiter (nach 30 Sekunden, dann in wachsenden Abständen bis
+  30 Minuten) und lädt sich neu, sobald der Wechselrichter antwortet. Die REST-Entitäten laufen währenddessen weiter.
 
 ### MQTT Bridge zeigt keine Daten
 - Prüfe ob MQTT Bridge in den Integrationsoptionen aktiviert ist

@@ -39,7 +39,8 @@ async def test_power_limit_readback_drift_confirms_the_write(observed) -> None:
     coord = _coord(data={mod.REG_BAT_MAX_CHARGE_LIMIT.name: observed})
     coord.client.read_register = AsyncMock(return_value=observed)
     await _limit_entity(coord).async_set_native_value(1000)
-    coord.async_write_register.assert_awaited_once_with(mod.REG_BAT_MAX_CHARGE_LIMIT, 1000)
+    coord.async_write_register.assert_awaited_once()
+    assert coord.async_write_register.await_args.args == (mod.REG_BAT_MAX_CHARGE_LIMIT, 1000)
 
 
 @pytest.mark.asyncio

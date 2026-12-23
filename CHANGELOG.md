@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- *Battery Max Charge Limit (Modbus)* no longer overwrites register 1038 while
+  *Block Battery Charging*, the Grid Feed-In Optimizer, the SoC controller or
+  the battery test controls it. The write fails with an error that names the
+  feature, as it already does over MQTT and the Modbus proxy.
+- MQTT: of several commands for one register within a second, the newest is now
+  written once the second is over. Before, it was dropped, so `5000` followed
+  by `0` left the battery at 5000 W. A failed write no longer uses up the slot.
+- MQTT: `battery_min_soc` and `battery_max_soc` outside the documented 5..100 %
+  are rejected instead of being sent to the inverter.
+- MQTT: `modbus/available` turns `offline` while the inverter does not answer
+  over Modbus and `online` again afterwards. A poll no longer aborts a publish
+  that is still running, so a slow broker also receives the `proxy/` topics.
+- Modbus that is unreachable during setup comes back by itself: KORE probes it
+  in the background and reloads once the inverter answers. Before, Modbus
+  entities, MQTT bridge and proxy stayed missing until a manual reload.
+- SoC controller: changing the target to the other side of the current SoC no
+  longer ends the session as "target reached", and a target that is refused
+  because another feature controls register 1038 is no longer shown as set.
+- Shadow management: switching one DC string takes the other strings' setting
+  from the inverter instead of the last poll, one switch at a time. Before, two
+  quick changes could undo each other, and an unknown value was written as 0.
+- Battery winter minimum SoC, ESB minimum/start SoC, communication monitor time,
+  battery control power offset, grid supply limit and smart-control fallback
+  time get an entity (disabled by default) on firmware that reports them under
+  their newer names, such as `Battery:Winter:MinSoC`.
+- The advanced write arm switch turns off in the UI when its time is over; the
+  update ran outside the event loop and failed.
+- A Modbus reconnect on which the inverter refuses the byte-order read counts
+  as a failed poll instead of an unexpected error with a traceback.
+
+### Changed
+- `em_state` shows values Kostal does not document (32 and above) as
+  "Unknown EM State" with the number. The former names, such as "Winter Mode
+  Step 3" for 32, had no source. Automations that compare with them need the
+  new text.
+- A setting the inverter accepts but does not apply is logged as a warning.
+
 ## [3.0.21] - 2026-11-13
 
 ### Fixed

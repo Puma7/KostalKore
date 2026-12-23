@@ -249,20 +249,20 @@ kostal_kore/{SERIAL}/proxy/command/battery_max_soc   → Max SoC (%)
 | `.../modbus/state` | Full JSON with all register values |
 | `.../modbus/register/{name}` | Individual register value |
 | `.../modbus/command/{name}` | Write to any writable register |
-| `.../modbus/available` | `online` / `offline` |
+| `.../modbus/available` | `online` / `offline`: `offline` while the inverter does not answer over Modbus and after KORE is unloaded. Not an MQTT last will: if Home Assistant crashes, it stays `online` |
 | `.../modbus/config` | JSON metadata for discovery |
 
 ## Traffic Flow Control
 
 | Feature | Implementation |
 |---|---|
-| **Rate limiting** | Max 1 write per register per second |
+| **Rate limiting** | Max 1 write per register per second. Of commands that arrive faster, the newest is written once the second is over |
 | **Command serialization** | Async lock prevents concurrent Modbus writes |
 | **Source tracking** | Every command logged with origin (proxy/evcc, mqtt/command) |
 | **Admin protection** | `modbus_enable`, `unit_id`, `byte_order` read-only via MQTT |
 | **Installer protection** | Battery write registers (words 1026–1045, 1280–1289) only with service code |
 | **NaN/Infinity guard** | Rejected at MQTT, coordinator, and client layers |
-| **Value validation** | Type check + numeric conversion before write |
+| **Value validation** | Type check + numeric conversion before write; min/max SoC only within 5..100 % |
 | **Write arbitration** | Battery registers blocked when SoC controller is active |
 
 ## Write arbitration (multi-client protection)
@@ -300,6 +300,14 @@ evcc writes REG 1034 ────► Proxy
 ### evcc write error "Server Device Busy" (0x06)
 - The SoC controller is active → set `number.XXX_battery_target_soc` to 0
 - Check the HA logs for `REJECTED write` messages
+
+### Setting "Battery Max Charge Limit (Modbus)" fails
+- *Block Battery Charging*, the Grid Feed-In Optimizer, the SoC controller or the battery test controls
+  register 1038 at the moment. The error names the feature; turn it off first.
+
+### Modbus was not reachable when Home Assistant started
+- KORE keeps probing Modbus in the background (after 30 seconds, then at growing intervals of up to
+  30 minutes) and reloads itself once the inverter answers. The REST entities keep working meanwhile.
 
 ### MQTT Bridge shows no data
 - Check whether the MQTT Bridge is enabled in the integration options

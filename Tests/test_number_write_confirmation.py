@@ -26,7 +26,8 @@ async def test_unconfirmed_readable_limit_fails_the_service(feedback):
     e = entity(coord)
     with pytest.raises(mod.ModbusClientError, match="Readback is unconfirmed"):
         await e.async_set_native_value(2000)
-    coord.async_write_register.assert_awaited_once_with(mod.REG_BAT_MAX_CHARGE_LIMIT, 2000)
+    coord.async_write_register.assert_awaited_once()
+    assert coord.async_write_register.await_args.args == (mod.REG_BAT_MAX_CHARGE_LIMIT, 2000)
     if feedback == 8000:
         coord.async_request_refresh.assert_awaited_once()
     else:
@@ -38,7 +39,8 @@ async def test_confirmed_readable_limit_succeeds():
     coord = _coord(data={mod.REG_BAT_MAX_CHARGE_LIMIT.name: 2000})
     coord.client.read_register = AsyncMock(return_value=2000)
     await entity(coord).async_set_native_value(2000)
-    coord.async_write_register.assert_awaited_once_with(mod.REG_BAT_MAX_CHARGE_LIMIT, 2000)
+    coord.async_write_register.assert_awaited_once()
+    assert coord.async_write_register.await_args.args == (mod.REG_BAT_MAX_CHARGE_LIMIT, 2000)
     coord.async_request_refresh.assert_awaited_once()
 
 
@@ -55,7 +57,8 @@ async def test_an_ignored_single_step_is_not_confirmation(register, requested, o
     coord.client.read_register = AsyncMock(return_value=observed)
     with pytest.raises(mod.ModbusClientError, match="unconfirmed"):
         await e.async_set_native_value(requested)
-    coord.async_write_register.assert_awaited_once_with(register, requested)
+    coord.async_write_register.assert_awaited_once()
+    assert coord.async_write_register.await_args.args == (register, requested)
 
 
 @pytest.mark.asyncio
@@ -63,7 +66,8 @@ async def test_float32_rounding_is_not_mistaken_for_a_refused_write():
     coord = _coord(data={mod.REG_BAT_MAX_CHARGE_LIMIT.name: 2000.0999755859375})
     coord.client.read_register = AsyncMock(return_value=2000.0999755859375)
     await entity(coord).async_set_native_value(2000.1)
-    coord.async_write_register.assert_awaited_once_with(mod.REG_BAT_MAX_CHARGE_LIMIT, 2000.1)
+    coord.async_write_register.assert_awaited_once()
+    assert coord.async_write_register.await_args.args == (mod.REG_BAT_MAX_CHARGE_LIMIT, 2000.1)
 
 
 @pytest.mark.asyncio
@@ -99,7 +103,8 @@ async def test_refresh_cannot_reuse_confirmation_from_an_invalidated_connection(
     coord.async_refresh = coord.async_request_refresh
     with pytest.raises(mod.ModbusClientError, match="invalidated during refresh"):
         await e.async_set_native_value(2000)
-    coord.async_write_register.assert_awaited_once_with(e._register, 2000)
+    coord.async_write_register.assert_awaited_once()
+    assert coord.async_write_register.await_args.args == (e._register, 2000)
     e._start_keepalive.assert_not_called()
 
 
@@ -126,7 +131,8 @@ async def test_delayed_device_feedback_can_confirm_within_bounded_retry():
     coord.client.read_register = AsyncMock(side_effect=[8000, 2000])
     await entity(coord).async_set_native_value(2000)
     assert coord.client.read_register.await_count == 2
-    coord.async_write_register.assert_awaited_once_with(mod.REG_BAT_MAX_CHARGE_LIMIT, 2000)
+    coord.async_write_register.assert_awaited_once()
+    assert coord.async_write_register.await_args.args == (mod.REG_BAT_MAX_CHARGE_LIMIT, 2000)
     coord.async_request_refresh.assert_awaited_once()
 
 
@@ -146,7 +152,8 @@ async def test_matching_but_untrusted_feedback_cannot_confirm(quality):
     coord.client.read_register = AsyncMock(side_effect=read)
     with pytest.raises(mod.ModbusClientError, match="unconfirmed"):
         await entity(coord).async_set_native_value(2000)
-    coord.async_write_register.assert_awaited_once_with(mod.REG_BAT_MAX_CHARGE_LIMIT, 2000)
+    coord.async_write_register.assert_awaited_once()
+    assert coord.async_write_register.await_args.args == (mod.REG_BAT_MAX_CHARGE_LIMIT, 2000)
 
 
 @pytest.mark.asyncio
@@ -187,5 +194,6 @@ async def test_newer_refresh_must_still_confirm_the_requested_limit(feedback, cy
     coord.async_refresh = coord.async_request_refresh
     with pytest.raises(mod.ModbusClientError, match="invalidated during refresh"):
         await e.async_set_native_value(2000)
-    coord.async_write_register.assert_awaited_once_with(e._register, 2000)
+    coord.async_write_register.assert_awaited_once()
+    assert coord.async_write_register.await_args.args == (e._register, 2000)
     e._start_keepalive.assert_not_called()

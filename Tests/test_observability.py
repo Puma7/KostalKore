@@ -850,7 +850,7 @@ def test_mqtt_bridge_logs_installer_rejection():
     assert audit.recent[0].result == "rejected_installer"
 
 
-def test_mqtt_bridge_rate_limited_count_incremented():
+def test_mqtt_bridge_counts_a_command_replaced_within_the_rate_limit():
     from custom_components.kostal_kore.mqtt_bridge import KostalMqttBridge
 
     audit = WriteAuditLog()
@@ -862,6 +862,8 @@ def test_mqtt_bridge_rate_limited_count_incremented():
     bridge._installer_access = True
     bridge._soc_controller = None
     bridge._last_write = {"some_reg": time.monotonic() + 1.0}  # recently written
+    bridge._deferred = {}
+    bridge._deferred_tasks = {"some_reg": MagicMock(done=lambda: False)}  # already waiting
     bridge._write_lock = MagicMock()
     bridge._command_count = 0
     bridge._rate_limited_count = 0
@@ -871,7 +873,10 @@ def test_mqtt_bridge_rate_limited_count_incremented():
 
     import asyncio
     asyncio.get_event_loop().run_until_complete(bridge._execute_write(reg, "5000", "test"))
+    assert bridge._rate_limited_count == 0  # kept, not dropped
+    asyncio.get_event_loop().run_until_complete(bridge._execute_write(reg, "0", "test"))
 
+    assert bridge._deferred["some_reg"][1] == 0
     assert bridge._rate_limited_count == 1
     assert audit.total_count == 1
     assert audit.recent[0].result == "rejected_rate"

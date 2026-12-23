@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Final, cast
 
 from aiohttp.client_exceptions import ClientError
 from homeassistant.components.switch import SwitchEntity, SwitchEntityDescription
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.event import async_call_later
@@ -644,8 +645,14 @@ class AdvancedWriteArmSwitch(SwitchEntity):
         self._remove_expire_listener = async_call_later(
             self.hass,
             max(1, int(self._plenticore.advanced_write_arm_seconds_left) + 1),
-            lambda _: self.async_write_ha_state(),
+            self._arm_window_expired,
         )
+        self.async_write_ha_state()
+
+    @callback
+    def _arm_window_expired(self, _now: datetime) -> None:
+        """Show the switch as off (callback: must run in the event loop)."""
+        self._remove_expire_listener = None
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
@@ -1165,43 +1172,56 @@ class PlenticoreShadowMgmtSwitch(
         """Return if entity is available."""
         return (
             super().available
+            and getattr(self.coordinator, "communication_stale", False) is not True
             and self.coordinator.data is not None
             and self.MODULE_ID in self.coordinator.data
             and self.SHADOW_DATA_ID in self.coordinator.data[self.MODULE_ID]
         )
 
-    def _get_shadow_mgmt_value(self) -> int:
-        """Return the current shadow management value for all strings as integer."""
+    def _get_shadow_mgmt_value(self) -> int | None:
+        """Return the polled value for all strings, None while it is unknown."""
         if not self.available or self.coordinator.data is None:
-            return 0
+            return None
         try:
             return int(self.coordinator.data[self.MODULE_ID][self.SHADOW_DATA_ID])
         except (ValueError, KeyError, TypeError):
-            return 0
+            return None
+
+    async def _async_set_string(self, enable: bool) -> None:
+        """Change only this string's bit of the value shared by all strings.
+
+        The bits of the other strings come from the inverter, not from the last
+        poll: that is up to 30 s old and would undo a change made meanwhile.
+        The lock keeps two strings switched together from overwriting each other.
+        """
+        async with self.coordinator.read_modify_write_lock:
+            response = await self.coordinator.async_read_data(
+                self.MODULE_ID, self.SHADOW_DATA_ID
+            )
+            try:
+                value = int((response or {})[self.MODULE_ID][self.SHADOW_DATA_ID])
+            except (ValueError, KeyError, TypeError) as err:
+                raise HomeAssistantError(
+                    "Shadow management was not changed: the setting of the other "
+                    "DC strings could not be read from the inverter"
+                ) from err
+            value = value | self._mask if enable else value & ~self._mask
+            written = await self.coordinator.async_write_data(
+                self.MODULE_ID, {self.SHADOW_DATA_ID: str(value)}
+            )
+        if written:
+            await self.coordinator.async_request_refresh()
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn shadow management on."""
-        shadow_mgmt_value = self._get_shadow_mgmt_value()
-        shadow_mgmt_value |= self._mask
-
-        if await self.coordinator.async_write_data(
-            self.MODULE_ID, {self.SHADOW_DATA_ID: str(shadow_mgmt_value)}
-        ):
-            await self.coordinator.async_request_refresh()
+        await self._async_set_string(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn shadow management off."""
-        shadow_mgmt_value = self._get_shadow_mgmt_value()
-        shadow_mgmt_value &= ~self._mask
-
-        if await self.coordinator.async_write_data(
-            self.MODULE_ID, {self.SHADOW_DATA_ID: str(shadow_mgmt_value)}
-        ):
-            await self.coordinator.async_request_refresh()
+        await self._async_set_string(False)
 
     @property
     def is_on(self) -> bool | None:  # pyright: ignore[reportIncompatibleVariableOverride]
         """Return true if shadow management is on."""
-        if not self.available or self.coordinator.data is None:
-            return None  # Return None during startup to show "unknown" state
-        return (self._get_shadow_mgmt_value() & self._mask) != 0
+        value = self._get_shadow_mgmt_value()
+        return None if value is None else (value & self._mask) != 0

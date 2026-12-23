@@ -366,12 +366,12 @@ async def test_switch_setup_and_entities_cover_paths(hass: HomeAssistant) -> Non
         "cov",
         DeviceInfo(identifiers={("kostal_plenticore", "x")}),
     )
-    assert sh._get_shadow_mgmt_value() == 0
     assert sh.is_on is None
     coordinator.data = {"devices:local": {"Generator:ShadowMgmt:Enable": "invalid"}}
-    assert sh._get_shadow_mgmt_value() == 0
+    assert sh.is_on is None
     coordinator.data = {"devices:local": {"Generator:ShadowMgmt:Enable": "1"}}
     assert sh.is_on is True
+    coordinator.async_read_data = AsyncMock(return_value=coordinator.data)
     await sh.async_turn_on()
     await sh.async_turn_off()
 
