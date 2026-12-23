@@ -114,6 +114,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TypeError`, and pymodbus 3.6 silently ignored it and addressed unit ID 0
   instead of the configured one. The keyword (`slave=` or `device_id=`) is now
   chosen from the installed pymodbus.
+- *Import Legacy Plenticore Data* and `kostal_kore.adopt_legacy_entity_ids`
+  now keep the legacy entity IDs. Before, the rebound registry rows stayed on
+  the `kostal_plenticore` platform: KORE could not find them after the reload,
+  created new entities (for example `sensor.new_dc_power`) and left the legacy
+  entity IDs orphaned as "not provided", while the migration reported success.
+  Both now unload the legacy entry first and move its entities to the
+  `kostal_kore` platform. They stop with an error, before changing anything, if
+  the legacy entry cannot be unloaded or a rewritten `unique_id` already
+  belongs to another KORE entity. The adopt dry-run is unchanged.
 
 ## [3.0.21] - 2026-11-13
 
