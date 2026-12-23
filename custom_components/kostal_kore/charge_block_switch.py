@@ -44,6 +44,7 @@ class BatteryChargeBlockSwitch(SwitchEntity):
     """Switch to block battery charging from PV/grid."""
 
     _unloading: bool = False  # class default for objects built without __init__
+    _lock: asyncio.Lock | None = None
 
     _attr_has_entity_name = True
     _english_name = "Block Battery Charging"
@@ -104,8 +105,22 @@ class BatteryChargeBlockSwitch(SwitchEntity):
         self._original_charge_limit = None
         return limit
 
+    def _operation_lock(self) -> asyncio.Lock:
+        """Return the lock that runs turn-on, turn-off and unload one at a time.
+
+        Without it a turn-on during the restore of a turn-off would reuse that
+        turn-off's claim on REG 1038 and lose it when the restore ends.
+        """
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Block battery charging: REG 1038 = 0."""
+        async with self._operation_lock():
+            await self._turn_on()
+
+    async def _turn_on(self) -> None:
         # Acquire before the snapshot: a refused turn-on must not keep the
         # value the current owner wrote, or a later turn-off restores it.
         if self._unloading:
@@ -144,6 +159,10 @@ class BatteryChargeBlockSwitch(SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Restore charging to previous limit."""
+        async with self._operation_lock():
+            await self._turn_off()
+
+    async def _turn_off(self) -> None:
         self._cancel_keepalive()
         if not self._is_on:
             # Already off: REG 1038 is not ours, so writing the device maximum
@@ -250,6 +269,10 @@ class BatteryChargeBlockSwitch(SwitchEntity):
         and again (as a no-op) when the entity is removed.
         """
         self._unloading = True
+        async with self._operation_lock():
+            await self._restore_for_unload()
+
+    async def _restore_for_unload(self) -> None:
         self._cancel_keepalive()
         if self._is_on:
             self._is_on = False

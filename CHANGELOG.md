@@ -40,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restored REG 1038, both switches refuse a turn-on until the entry is set up
   again. Cancelling a turn-off, a SoC stop or a battery test during the restore
   still releases REG 1038.
+  A turn-on of either switch while its turn-off is still restoring waits for
+  it. Before, the switch ended up on without holding REG 1038.
 - The *Block Battery Charging* keepalive keeps running after a failed write
   (for example the nightly `Server device failure`) and blocks again once the
   inverter answers. Before, one failed write ended it while the switch still

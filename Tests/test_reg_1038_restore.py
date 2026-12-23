@@ -538,3 +538,81 @@ async def test_soc_stop_cancelled_during_its_restore_still_releases_reg_1038() -
 
     assert controller._wrote_1034 is False
     assert get_reg_1038_owner_manager(hass, ENTRY).current is None
+
+
+@pytest.mark.parametrize("make", [_charge_block, _grid_limiter])
+@pytest.mark.parametrize("ending", ["turn_off", "unload"])
+async def test_turn_on_during_a_restore_owns_reg_1038_or_is_refused(make, ending) -> None:
+    """A turn-on must not reuse the claim that the running restore releases."""
+    coord = _Registers({"bat_max_charge_limit": 3000.0})
+    hass = _hass()
+    switch = make(coord, hass)
+    owner = get_reg_1038_owner_manager(hass, ENTRY)
+    await switch.async_turn_on()
+
+    restoring, finish = asyncio.Event(), asyncio.Event()
+
+    async def _slow_restore(reg: object, value: float) -> None:
+        if value == 3000.0:
+            restoring.set()
+            await finish.wait()
+        await coord._write(reg, value)
+
+    async def _slow_read(reg: object) -> float:
+        for _ in range(20):  # the restore ends while this read is waiting
+            await asyncio.sleep(0)
+        return await coord._read(reg)
+
+    coord.async_write_register.side_effect = _slow_restore
+    coord.client.read_register.side_effect = _slow_read
+    ended = asyncio.ensure_future(
+        switch.async_turn_off() if ending == "turn_off" else switch.async_release_for_unload()
+    )
+    await restoring.wait()
+    turned_on = asyncio.ensure_future(switch.async_turn_on())
+    await asyncio.sleep(0)
+    finish.set()
+    await ended
+
+    if ending == "unload":
+        with pytest.raises(HomeAssistantError, match="unloading"):
+            await turned_on
+        assert not switch.is_on
+        assert owner.current is None
+        return
+    await turned_on
+    assert switch.is_on
+    assert owner.current is not None
+    await switch.async_turn_off()
+    assert owner.current is None
+    assert coord.values["bat_max_charge_limit"] == 3000.0
+
+
+async def test_grid_limiter_turn_on_waits_for_the_restore_of_a_failed_loop() -> None:
+    """A loop that ended on an error releases REG 1038 before the next turn-on."""
+    coord = _Registers({"bat_max_charge_limit": 3000.0})
+    hass = _hass()
+    limiter = _grid_limiter(coord, hass)
+    owner = get_reg_1038_owner_manager(hass, ENTRY)
+    restoring, finish = asyncio.Event(), asyncio.Event()
+
+    async def _slow_restore(reg: object, value: float) -> None:
+        restoring.set()
+        await finish.wait()
+        await coord._write(reg, value)
+
+    coord.async_write_register.side_effect = _slow_restore
+    with patch.object(limiter, "_read_float", AsyncMock(side_effect=RuntimeError("boom"))):
+        await limiter.async_turn_on()
+        await restoring.wait()
+    assert not limiter.is_on
+
+    turned_on = asyncio.ensure_future(limiter.async_turn_on())
+    await asyncio.sleep(0)
+    finish.set()
+    await turned_on
+
+    assert limiter.is_on
+    assert owner.current == OWNER_GRID_FEEDIN
+    await limiter.async_turn_off()
+    assert owner.current is None
