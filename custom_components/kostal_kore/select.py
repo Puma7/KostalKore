@@ -104,10 +104,11 @@ async def _get_settings_data_safe(plenticore: Any, operation: str) -> dict[str, 
             if hasattr(plenticore, "async_get_settings_cached")
             else plenticore.client.get_settings
         )
-        return await asyncio.wait_for(
+        settings: dict[str, Any] = await asyncio.wait_for(
             getter(),
             timeout=SELECT_SETTINGS_FETCH_TIMEOUT_SECONDS
         )
+        return settings
     except Exception as err:
         _handle_select_error(err, operation)
         return {}

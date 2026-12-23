@@ -98,10 +98,11 @@ async def _fetch_switch_settings(plenticore: Any) -> dict[str, Any]:
             if hasattr(plenticore, "async_get_settings_cached")
             else plenticore.client.get_settings
         )
-        return await asyncio.wait_for(
+        settings: dict[str, Any] = await asyncio.wait_for(
             settings_getter(),
             timeout=SWITCH_SETTINGS_FETCH_TIMEOUT_SECONDS,
         )
+        return settings
     except asyncio.TimeoutError:
         _LOGGER.warning(
             "Timeout fetching settings data for switch setup"
