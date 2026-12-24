@@ -23,6 +23,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import Entity
 from homeassistant.util import slugify
 
+from .helper import device_info_as_dict
+
 EnglishNames = dict[str, dict[str, str]]
 _AdderT = TypeVar("_AdderT", bound=Callable[..., Any])
 
@@ -96,8 +98,7 @@ def apply_names(entity: Entity, domain: str, english: EnglishNames) -> None:
     if name is None:
         name = source
     if entity.entity_id is None and name:
-        device_info = entity.device_info or {}
-        device = device_info.get("name")
+        device = device_info_as_dict(entity.device_info).get("name")
         entity.entity_id = f"{domain}.{slugify(f'{device} {name}' if isinstance(device, str) else name)}"
 
 

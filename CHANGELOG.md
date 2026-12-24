@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.23] - 2026-12-24
+
+### Changed
+- KORE no longer uses anything Home Assistant deprecated for removal in
+  2027.12. Home Assistant 2026.12 logged five warnings about it at every start.
+  - Device details (`DeviceInfo`) are read through one helper that works with
+    the new dataclass and with the dict of older versions. This covers entity
+    IDs, the MQTT bridge's device ID and the diagnostics download.
+  - The constants `ATTR_IDENTIFIERS` and `ATTR_CONFIGURATION_URL` and the alias
+    `UNDEFINED` are no longer imported.
+
 ## [3.0.22] - 2026-12-23
 
 ### Fixed

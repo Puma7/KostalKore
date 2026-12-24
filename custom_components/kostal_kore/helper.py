@@ -10,12 +10,13 @@ import math
 import re
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, Final, cast
 
 from aiohttp.client_exceptions import ClientError
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import Unauthorized, UnknownUser
+from homeassistant.helpers.device_registry import DeviceInfo
 from yarl import URL
 
 from .const import CONF_INSTALLER_ACCESS, DOMAIN
@@ -32,6 +33,20 @@ _KNOWN_HOSTNAME_IDS: Final[tuple[str, ...]] = (SettingId.HOSTNAME, "Hostname")
 HOSTNAME_ID_TIMEOUT_SECONDS: Final[float] = 30.0
 DEFAULT_CONFIRMATION_CODE_LEN: Final[int] = 6
 DEFAULT_CONFIRMATION_CODE_ALPHABET: Final[str] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def device_info_as_dict(device_info: DeviceInfo | None) -> dict[str, Any]:
+    """Return the set fields of a device info as a new dict.
+
+    Home Assistant 2026.12 made ``DeviceInfo`` a dataclass and drops its
+    dict-style access in 2027.12; before that it is a plain dict.
+    """
+    if device_info is None:
+        return {}
+    if isinstance(device_info, Mapping):
+        return dict(device_info)
+    fields: dict[str, Any] = device_info.as_dict()
+    return fields
 
 
 def validate_bind_address(value: Any) -> str | None:

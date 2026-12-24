@@ -55,7 +55,7 @@ from .degradation_tracker import DegradationTracker
 from .diagnostics_engine import DiagnosticsEngine
 from .fire_safety import FireSafetyMonitor
 from .health_monitor import InverterHealthMonitor
-from .helper import parse_modbus_exception
+from .helper import device_info_as_dict, parse_modbus_exception
 from .ksem_coordinator import KsemDataUpdateCoordinator
 from .longevity_advisor import LongevityAdvisor
 from .migration_services import (
@@ -367,7 +367,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: PlenticoreConfigEntry) -
         ):
             # Extract device identifier from DeviceInfo identifiers set.
             device_id: str = str(entry.entry_id)
-            for _domain, _ident in plenticore.device_info.get("identifiers", set()):
+            for _domain, _ident in device_info_as_dict(plenticore.device_info).get("identifiers", set()):
                 if _domain == DOMAIN and _ident != "unknown":
                     device_id = str(_ident)
                     break
