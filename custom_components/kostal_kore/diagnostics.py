@@ -20,7 +20,7 @@ from homeassistant.components.diagnostics import REDACTED, async_redact_data
 from homeassistant.components.http.auth import async_sign_path
 from homeassistant.components.http.const import KEY_HASS_REFRESH_TOKEN_ID, KEY_HASS_USER
 from homeassistant.components.websocket_api.connection import current_connection
-from homeassistant.const import ATTR_CONFIGURATION_URL, ATTR_IDENTIFIERS, ATTR_NAME, CONF_PASSWORD
+from homeassistant.const import ATTR_NAME, CONF_PASSWORD
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import Unauthorized
 from homeassistant.helpers import config_validation as cv  # noqa: F401
@@ -33,7 +33,7 @@ from .const_ids import STRING_FEATURE_TEMPLATE, ModuleId, SettingId, string_feat
 from .coordinator import PlenticoreConfigEntry
 
 # Import MODBUS exception handling from coordinator
-from .helper import async_require_admin, parse_modbus_exception
+from .helper import async_require_admin, device_info_as_dict, parse_modbus_exception
 from .pykoplenti import ApiException
 
 _LOGGER = logging.getLogger(__name__)
@@ -348,11 +348,11 @@ async def async_get_config_entry_diagnostics(
         config_block["_error"] = config_fetch_error
     data["configuration"] = config_block
 
-    device_info = {**plenticore.device_info}
-    device_info[ATTR_IDENTIFIERS] = REDACTED  # contains serial number
+    device_info = device_info_as_dict(plenticore.device_info)
+    device_info["identifiers"] = REDACTED  # contains serial number
     # configuration_url embeds the configured host, and the device name falls
     # back to the host when the inverter reports no hostname.
-    device_info[ATTR_CONFIGURATION_URL] = REDACTED
+    device_info["configuration_url"] = REDACTED
     if device_info.get(ATTR_NAME) == config_entry.data.get(CONF_HOST):
         device_info[ATTR_NAME] = REDACTED
     data["device"] = device_info

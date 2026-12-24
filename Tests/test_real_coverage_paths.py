@@ -21,6 +21,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.kostal_kore.helper import device_info_as_dict
 from custom_components.kostal_kore.pykoplenti import ApiException, ProcessData, SettingsData
 
 
@@ -120,7 +121,7 @@ async def test_plenticore_async_setup_tolerates_metadata_timeout(
         p._fetch_device_metadata = AsyncMock(side_effect=asyncio.TimeoutError())
 
         assert await p.async_setup() is True
-        assert p.device_info.get("name") == "192.168.1.2"
+        assert device_info_as_dict(p.device_info).get("name") == "192.168.1.2"
 
 
 @pytest.mark.asyncio

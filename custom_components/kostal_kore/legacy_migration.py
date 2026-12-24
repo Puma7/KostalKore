@@ -17,7 +17,6 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.typing import UNDEFINED
 
 from .const import (
     CONF_ACCESS_ROLE,
@@ -285,9 +284,8 @@ def _async_apply_entity_rebinds(
             step.entity_id,
             DOMAIN,
             new_config_entry_id=target_entry_id,
-            new_unique_id=(
-                UNDEFINED if step.new_unique_id is None else step.new_unique_id
-            ),
+            # Left out, the unique ID stays as it is
+            **({} if step.new_unique_id is None else {"new_unique_id": step.new_unique_id}),
         )
 
 

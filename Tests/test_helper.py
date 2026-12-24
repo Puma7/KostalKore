@@ -24,6 +24,7 @@ from custom_components.kostal_kore.helper import (
     PlenticoreDataFormatter,
     battery_efficiency_measurement_quality,
     dc_pv_power_to_ac_estimate_w,
+    device_info_as_dict,
     ensure_installer_access,
     firmware_at_least,
     generate_confirmation_code,
@@ -491,3 +492,22 @@ def test_firmware_at_least() -> None:
     assert firmware_at_least((3, 5, 0), 3, 5, 1) is False  # patch gate
     # Unknown firmware is fail-safe: never assume a newer feature is present.
     assert firmware_at_least(None, 3, 5) is False
+
+
+def test_device_info_as_dict_reads_every_form(caplog: pytest.LogCaptureFixture) -> None:
+    """The dict up to 2026.11, the dataclass from 2026.12 on, and no device info at all."""
+    fields = {"identifiers": {(DOMAIN, "serial")}, "name": "scb"}
+
+    assert device_info_as_dict(None) == {}
+    # Whatever the installed Home Assistant has, without a deprecated access
+    assert device_info_as_dict(DeviceInfo(**fields)) == fields
+    assert "deprecated" not in caplog.text
+
+    old_form = dict(fields)
+    copied = device_info_as_dict(old_form)  # type: ignore[arg-type]
+    assert copied == fields
+    copied["name"] = "changed"
+    assert old_form["name"] == "scb"
+
+    new_form = SimpleNamespace(as_dict=lambda: dict(fields))
+    assert device_info_as_dict(new_form) == fields  # type: ignore[arg-type]

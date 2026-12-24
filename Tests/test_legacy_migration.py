@@ -11,7 +11,6 @@ from homeassistant.const import STATE_UNKNOWN
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.typing import UNDEFINED
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.kostal_kore.const import (
@@ -754,7 +753,6 @@ async def test_migration_and_cleanup_cover_remaining_no_unique_and_device_none_p
         "sensor.legacy_no_uid",
         DOMAIN,
         new_config_entry_id=target_entry.entry_id,
-        new_unique_id=UNDEFINED,
     )
     assert migrated.migrated_entities == 1
     assert migrated.migrated_devices == 0
@@ -1162,6 +1160,8 @@ async def _async_setup_live_legacy_sensor(hass, source, unique_id, object_id):
             async_setup_entry=async_setup_entry,
             async_unload_entry=async_unload_entry,
         ),
+        # From 2026.12 on, a core stand-in may no longer return a boolean
+        built_in=False,
     )
     mock_platform(hass, f"{LEGACY_DOMAIN}.config_flow", None)
     mock_platform(hass, f"{LEGACY_DOMAIN}.sensor", MockPlatform(async_setup_entry=async_setup_sensor))
